@@ -4,8 +4,8 @@ Three pieces, each optional on its own:
 
 | Piece | What it gives | Where |
 |---|---|---|
-| **Connector** (MCP server) | The nine read-only tools | `https://<host>/mcp` + API key |
-| **Skills** (plugin) | How to use the tools correctly | `plugin/` (or `dist/*.zip`) |
+| **Connector** (MCP server) | The nine read-only tools and the skills (natively, or through `skill_get`) | `https://<host>/mcp` + API key |
+| **Plugin** (optional) | The same skills, for clients that cannot load them from the connector | `plugin/` (or `dist/*.zip`) |
 | **Instructions** | When to use which skill; the rules | [PROJECT-INSTRUCTIONS.md](PROJECT-INSTRUCTIONS.md) |
 
 The tools work without the skills, but the skills carry the knowledge that
@@ -24,7 +24,7 @@ Endpoints on the same host and key:
 
 | Path | Tools | Use for |
 |---|---|---|
-| `/mcp` | all nine | new setups, claude.ai |
+| `/mcp` | all nine + the skills | new setups, claude.ai |
 | `/sop/mcp` | the six `sop_*` tools | drop-in for an existing `sop-tools` server |
 | `/bible/mcp` | `bible_search`, `bible_lookup`, `bible_list_translations` | drop-in for an existing `bible-tools` server |
 
@@ -58,7 +58,12 @@ read-only, so claude.ai does not ask for approval per call.
 
 ### Skills
 
-Build first: `python3 scripts/build_plugin.py`. Then either:
+Nothing to install: the connector serves its skills, and a server deploy updates them.
+Claude needs a version that loads skills from connectors (Claude Code 2.1.347 or newer);
+after the first deploy they can take up to a day to appear in chats. Where they do not load
+(scheduled tasks, `claude -p`, the Agent SDK), Claude reads them with the `skill_get` tool.
+
+Only if you need them as files, build first: `python3 scripts/build_plugin.py`. Then either:
 
 - **Plugin:** add this repository as a plugin marketplace (it has
   `.claude-plugin/marketplace.json`) or upload `dist/bible-sop.zip`, depending on
@@ -79,7 +84,7 @@ enable the `bible-sop` connector and skills.
 ### Existing project (e.g. `sbl`)
 
 1. Enable the `bible-sop` connector next to the project's own connector.
-2. Install the `bible-sop` skills next to the project's skills.
+2. The connector brings the `bible-sop` skills; there is nothing else to install.
 3. Append **Block B** of [PROJECT-INSTRUCTIONS.md](PROJECT-INSTRUCTIONS.md) to the
    project instructions. (The sbl project instructions in
    `plugins/PROJECT-INSTRUCTIONS.md` already contain it; skip this step there.)

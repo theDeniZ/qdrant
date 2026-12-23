@@ -1,16 +1,15 @@
 # Integrating bible-sop
 
-Three pieces, each optional on its own:
+Two pieces:
 
 | Piece | What it gives | Where |
 |---|---|---|
 | **Connector** (MCP server) | The nine read-only tools and the skills (natively, or through `skill_get`) | `https://<host>/mcp` + API key |
-| **Plugin** (optional) | The same skills, for clients that cannot load them from the connector | `plugin/` (or `dist/*.zip`) |
 | **Instructions** | When to use which skill; the rules | [PROJECT-INSTRUCTIONS.md](PROJECT-INSTRUCTIONS.md) |
 
 The tools work without the skills, but the skills carry the knowledge that
 prevents wrong quotations: numbering quirks, score calibration, per-language
-pagination, and compilations. Install both.
+pagination, and compilations.
 
 ## 0. Get an API key
 
@@ -63,18 +62,6 @@ Claude needs a version that loads skills from connectors (Claude Code 2.1.347 or
 after the first deploy they can take up to a day to appear in chats. Where they do not load
 (scheduled tasks, `claude -p`, the Agent SDK), Claude reads them with the `skill_get` tool.
 
-Only if you need them as files, build first: `python3 scripts/build_plugin.py`. Then either:
-
-- **Plugin:** add this repository as a plugin marketplace (it has
-  `.claude-plugin/marketplace.json`) or upload `dist/bible-sop.zip`, depending on
-  what your plan offers; or
-- **Individual skills:** Settings → Capabilities → Skills → upload
-  `dist/skills/corpus-lookup.zip`, `corpus-research.zip`, `quote-verify.zip`,
-  `quote-translate.zip`.
-
-The plugin's `.mcp.json` is for Claude Code. On claude.ai the connector above is
-what supplies the tools.
-
 ### New project
 
 Create a Project, paste **Block A** of
@@ -87,7 +74,7 @@ enable the `bible-sop` connector and skills.
 2. The connector brings the `bible-sop` skills; there is nothing else to install.
 3. Append **Block B** of [PROJECT-INSTRUCTIONS.md](PROJECT-INSTRUCTIONS.md) to the
    project instructions. (The sbl project instructions in
-   `plugins/PROJECT-INSTRUCTIONS.md` already contain it; skip this step there.)
+   `docs/PROJECT-INSTRUCTIONS.md` already contain it; skip this step there.)
 
 For **sbl** specifically: its `lesson-translate`, `plan-*` and `sermon-prep`
 skills call "the connected Bible and SoP lookup tools"
@@ -134,20 +121,6 @@ two drop-in endpoints under the old server names instead:
                  "headers": { "Authorization": "Bearer ${BIBLE_SOP_MCP_KEY}" } }
 ```
 
-### Plugin (skills + connector)
-
-```
-/plugin marketplace add <git URL of this repo>
-/plugin install bible-sop@bible-sop
-```
-
-The plugin brings its own `bible-sop` server
-(`${BIBLE_SOP_MCP_URL:-https://qdrant.thedeniz.dev/mcp}` with
-`${BIBLE_SOP_MCP_KEY}`). Export `BIBLE_SOP_MCP_KEY` before starting Claude Code.
-If the project already registers the drop-in endpoints under `sop-tools` /
-`bible-tools`, you get both sets of names. That is harmless, but you can disable
-the plugin's server in `/mcp`.
-
 ### CLAUDE.md
 
 Append **Block B** of [PROJECT-INSTRUCTIONS.md](PROJECT-INSTRUCTIONS.md) (or use
@@ -157,7 +130,7 @@ Block A for a project that is only about quotations).
 
 Any client that speaks Streamable HTTP and can send a header works:
 URL `https://<host>/mcp`, header `Authorization: Bearer <key>`. Without the
-skills, give the model at least [references/TOOLS.md](../references/TOOLS.md)
+skills, give the model at least [references/TOOLS.md](../skills/references/TOOLS.md)
 and the rules from Block A.
 
 ## Troubleshooting

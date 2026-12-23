@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -85,8 +86,14 @@ class ServerTest(unittest.TestCase):
             for f in s["resources"]:
                 text = self.ok("resources/read", {"uri": f["uri"]})["contents"][0]["text"].encode()
                 self.assertEqual("sha256:" + hashlib.sha256(text).hexdigest(), f["digest"], f["uri"])
-                on_disk = ROOT / "plugin" / "skills" / f["uri"].removeprefix("skill://")
+                path = f["uri"].removeprefix(f"skill://{name}/")
+                on_disk = ROOT / "skills" / (path if path.startswith("references/") else f"{name}/{path}")
                 self.assertEqual(text, on_disk.read_bytes())
+            main = (ROOT / "skills" / name / "SKILL.md").read_text(encoding="utf-8")
+            served = {f["uri"].removeprefix(f"skill://{name}/") for f in s["resources"]}
+            links = set(re.findall(r"\]\((references/[^)#]+)", main))
+            self.assertLessEqual(links, served, name)
+            self.assertLessEqual(len(s["frontmatter"]["description"]), 1024, name)
 
     def test_scoped_endpoints_have_no_skills(self):
         for path, count in (("/sop/mcp", 6), ("/bible/mcp", 3)):
@@ -108,7 +115,7 @@ class ServerTest(unittest.TestCase):
     def test_skill_get(self):
         out = skills.skill_get("quote-verify", "references/TOOLS.md")
         self.assertIn("references/TOOLS.md", out["files"])
-        self.assertEqual(out["text"], (ROOT / "references" / "TOOLS.md").read_text(encoding="utf-8"))
+        self.assertEqual(out["text"], (ROOT / "skills" / "references" / "TOOLS.md").read_text(encoding="utf-8"))
         for args in ({"name": "nope"}, {"name": "quote-verify", "file": "../../../requirements.txt"}):
             res = self.ok("tools/call", {"name": "skill_get", "arguments": args})
             self.assertTrue(res["isError"])

@@ -7,9 +7,8 @@ writings (12 languages), offered in three parts:
    over Streamable HTTP, backed by an existing Qdrant instance, with per-client API keys you create and revoke
    in a small admin UI. The keys work as a bearer header or through OAuth
    (claude.ai custom connectors).
-2. **Skills** (`plugin/skills/`): `corpus-lookup`, `corpus-research`, `quote-verify`,
-   `quote-translate`. The server hands them out itself; the plugin that packs the same
-   files (`plugin/`) remains for clients that cannot load skills from a connector.
+2. **Skills** (`skills/`): `corpus-lookup`, `corpus-research`, `quote-verify`,
+   `quote-translate`. The server hands them out itself.
 3. **Project setup** (`docs/`): instructions for new projects and for adding this
    to existing ones (claude.ai and Claude Code).
 
@@ -21,11 +20,8 @@ writings (12 languages), offered in three parts:
 ├── Dockerfile, docker-compose.yml, requirements.txt
 ├── Formula/                sopack.rb — this repo is the Homebrew tap (Formula/README.md)
 ├── .github/workflows/      release-sopack.yml (GitHub Actions)
-├── .claude-plugin/         marketplace.json → ./plugin
-├── plugin/                 the bible-sop plugin (.mcp.json + skills/)
-├── .claude/skills/         corpus-prep — maintainer-only sopack skill (not in the plugin)
-├── references/             CANONICAL skill references; copied into each skill by the build
-├── scripts/                build_plugin.py
+├── skills/                 the served skills; references/ is shared by all of them
+├── .claude/skills/         corpus-prep — maintainer-only sopack skill (not served)
 └── docs/                   INTEGRATION, PROJECT-INSTRUCTIONS, IMPORT-PIPELINE, IMPORT-API, SOPACK-*, acquisition lists
 ```
 
@@ -97,23 +93,18 @@ callbacks), `OAUTH_ACCESS_TTL`, `OAUTH_REFRESH_TTL` (seconds).
 
 ## Skills
 
-`app/skills.py` serves `plugin/skills/` on `/mcp` with the MCP Skills extension
+`app/skills.py` serves `skills/` on `/mcp` with the MCP Skills extension
 (`io.modelcontextprotocol/skills`, protocol 2026-07-28): `skills/list`, `skills/get` and
 `resources/read` of `skill://<name>/…`. The files are baked into the image, so a deploy
 updates the tools and their skills together. A client without the extension (scheduled
 tasks, `claude -p`, the Agent SDK, older apps) reads the same text with the `skill_get`
 tool. `/sop/mcp` and `/bible/mcp` serve no skills, because the skills need both tool families.
 
-## Plugin and project setup
+To change one, edit `skills/<name>/SKILL.md`, or `skills/references/*.md` for what all four share
+(the server adds these files to each skill as its `references/`), and deploy.
+`python -m app.tests.test_server` checks that they load and that their links resolve.
 
-```bash
-python3 scripts/build_plugin.py          # sync references → skills, validate, zip to dist/
-python3 scripts/build_plugin.py --check  # CI: fail if skills are stale or invalid
-```
-
-Edit `references/*.md` and `plugin/skills/*/SKILL.md`, never the copied
-`plugin/skills/*/references/`. Then run the build and commit `plugin/`
-(`dist/` is ignored).
+## Project setup
 
 - Connecting claude.ai, Claude Code or another client, and adding the skills to
   a new or existing project (e.g. sbl): **[docs/INTEGRATION.md](docs/INTEGRATION.md)**
@@ -136,7 +127,7 @@ build or verify a pack). The workflow is:
 
 Steps 1–2 (metadata research through a verified pack) are the
 **`corpus-prep`** project skill (`.claude/skills/corpus-prep/`, maintainers only,
-not part of the public plugin) — it drives `sopack extract/inspect/pack/
+not served by the server) — it drives `sopack extract/inspect/pack/
 verify` end to end and hands the finished pack to you; it never uploads
 or imports (step 3 is always a manual, confirmed action).
 

@@ -7,9 +7,9 @@ name: CI sopack
 
 on:
   push:
-    paths: ["sopack-rs/**", "app/**", "plugin/skills/**", "requirements.txt", ".github/workflows/ci-sopack.yml"]
+    paths: ["sopack-rs/**", "app/**", "skills/**", "requirements.txt", ".github/workflows/ci-sopack.yml"]
   pull_request:
-    paths: ["sopack-rs/**", "app/**", "plugin/skills/**", "requirements.txt", ".github/workflows/ci-sopack.yml"]
+    paths: ["sopack-rs/**", "app/**", "skills/**", "requirements.txt", ".github/workflows/ci-sopack.yml"]
 
 env:
   CARGO_TERM_COLOR: always

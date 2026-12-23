@@ -21,7 +21,7 @@ import re
 from typing import Any
 
 import requests
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 from fastembed import TextEmbedding
 
 try:  # inside the qdrant/ server package
@@ -40,7 +40,7 @@ _VECTOR_NAME = "fast-multilingual-e5-large"
 # indexed with "passage: "). Must match build_bible_vector_index.py.
 _QUERY_PREFIX = "query: "
 
-mcp = FastMCP("bible-tools")
+mcp = MCPServer("bible-tools")
 
 # Lazy-loaded embedder
 _embedder = None

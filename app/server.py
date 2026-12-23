@@ -2,7 +2,7 @@
 
 Endpoints (Streamable HTTP, stateless, JSON responses)::
 
-    /mcp        all nine tools — for the claude.ai custom connector
+    /mcp        all nine lookup tools + the skills — for the claude.ai custom connector
     /sop/mcp    the six sop_* tools   (drop-in for a local "sop-tools")
     /bible/mcp  the three bible_* tools (drop-in for a local "bible-tools")
     /healthz    unauthenticated liveness probe
@@ -12,6 +12,9 @@ Every MCP request needs a valid, unrevoked API key as
 ``Authorization: Bearer <key>``, or an OAuth access token obtained with one
 (``auth.py``: the key as client secret, or pasted on the sign-in page). Keys
 are managed in the admin UI (``admin.py``) on a separate, non-public port.
+
+``/mcp`` also serves the usage skills (``skills.py``): natively to clients with the MCP
+Skills extension, and through the ``skill_get`` tool to every other client.
 
 Only the read tools of ``sop_tools`` / ``bible_tools`` are registered; the
 server talks to Qdrant with search/scroll/GET calls only, and every tool is
@@ -29,14 +32,15 @@ import threading
 
 import anyio
 import uvicorn
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from starlette.applications import Starlette
 from starlette.responses import PlainTextResponse
 from starlette.routing import Route
 
-from . import admin, auth, bible_tools, keystore, seed, sop_tools
+from . import admin, auth, bible_tools, keystore, seed, skills, sop_tools
 
 log = logging.getLogger("qdrant-mcp")
 
@@ -64,7 +68,16 @@ def _threaded(fn):
     """Async wrapper so blocking Qdrant/embedding calls don't stall the loop."""
     @functools.wraps(fn)
     async def wrapper(*args, **kwargs):
-        return await anyio.to_thread.run_sync(functools.partial(fn, *args, **kwargs))
+        try:
+            return await anyio.to_thread.run_sync(functools.partial(fn, *args, **kwargs))
+        except ToolError:
+            raise
+        except Exception as exc:
+            # SDK 2 shows a client only the text of a ToolError. The lookup tools explain a
+            # wrong argument (or an unreachable Qdrant) in plain exceptions, so pass that on.
+            if not isinstance(exc, (ValueError, LookupError)):
+                log.exception("tool %s failed", fn.__name__)
+            raise ToolError(str(exc)) from exc
     return wrapper
 
 
@@ -77,29 +90,40 @@ def _transport_security() -> TransportSecuritySettings:
         allowed_origins=[f"https://{h}" for h in hosts] + [f"http://{h}" for h in hosts])
 
 
-_READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False,
-                             idempotentHint=True, openWorldHint=False)
+_READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False,
+                             idempotent_hint=True, open_world_hint=False)
 
 
-def _build_mcp(name: str, path: str, tools, instructions: str) -> FastMCP:
-    mcp = FastMCP(name, instructions=instructions, stateless_http=True, json_response=True,
-                  streamable_http_path=path, transport_security=_transport_security())
+def _build_mcp(name: str, tools, instructions: str, with_skills: bool = False) -> MCPServer:
+    mcp = MCPServer(name, instructions=instructions,
+                    extensions=[skills.extension()] if with_skills else [])
     for fn in tools:
         mcp.add_tool(_threaded(fn), annotations=_READ_ONLY)
     return mcp
+
+
+def _http_app(mcp: MCPServer, path: str) -> Starlette:
+    return mcp.streamable_http_app(streamable_http_path=path, stateless_http=True,
+                                   json_response=True, transport_security=_transport_security())
 
 
 _INSTR_SOP = ("Read-only Spirit of Prophecy (Ellen G. White) paragraph lookup against a "
               "multilingual Qdrant index. Query in the language you want results in.")
 _INSTR_BIBLE = ("Read-only Bible verse lookup and semantic search across the indexed "
                 "translations. OSIS keys are KJV-numbered; mind versification differences.")
+_INSTR_SKILLS = ("Before quoting Scripture or Ellen White, load the matching skill of this server: "
+                 "corpus-lookup (retrieve a verse or passage), corpus-research (a theme or a "
+                 "verse), quote-verify (check quotations), quote-translate (quotations in another "
+                 "language). If this client does not list them as skills, read them with skill_get.")
 
+# The skills need both tool families, so only the full endpoint serves them.
 MCP_PATHS = [
-    ("/mcp", ("qdrant-tools", SOP_TOOLS + BIBLE_TOOLS, _INSTR_SOP + " " + _INSTR_BIBLE)),
-    ("/sop/mcp", ("sop-tools", SOP_TOOLS, _INSTR_SOP)),
-    ("/bible/mcp", ("bible-tools", BIBLE_TOOLS, _INSTR_BIBLE)),
+    ("/mcp", ("qdrant-tools", SOP_TOOLS + BIBLE_TOOLS + [skills.skill_get],
+              " ".join((_INSTR_SOP, _INSTR_BIBLE, _INSTR_SKILLS)), True)),
+    ("/sop/mcp", ("sop-tools", SOP_TOOLS, _INSTR_SOP, False)),
+    ("/bible/mcp", ("bible-tools", BIBLE_TOOLS, _INSTR_BIBLE, False)),
 ]
-SERVERS = [_build_mcp(name, path, tools, instr) for path, (name, tools, instr) in MCP_PATHS]
+SERVERS = [(_build_mcp(*spec), path) for path, spec in MCP_PATHS]
 
 
 @contextlib.asynccontextmanager
@@ -113,7 +137,7 @@ async def _lifespan(app):
     seed.ensure_data_dirs()
     seed.remove_legacy_files()
     async with contextlib.AsyncExitStack() as stack:
-        for s in SERVERS:
+        for s, _ in SERVERS:
             await stack.enter_async_context(s.session_manager.run())
         if os.environ.get("WARM_EMBEDDER", "1") == "1":
             threading.Thread(target=_shared_embedder, daemon=True).start()
@@ -127,8 +151,8 @@ async def _healthz(request):
 
 def _build_mcp_app() -> Starlette:
     routes = [Route("/healthz", _healthz)] + auth.routes([p for p, _ in MCP_PATHS])
-    for s in SERVERS:
-        routes.extend(s.streamable_http_app().routes)
+    for s, path in SERVERS:
+        routes.extend(_http_app(s, path).routes)
     return Starlette(routes=routes, lifespan=_lifespan)
 
 

@@ -31,7 +31,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import requests
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 from fastembed import TextEmbedding
 
 
@@ -47,7 +47,7 @@ _PASS2_THRESHOLD = 0.50
 _MAX_BATCH = 50
 _MAX_PARAGRAPHS = 400
 
-mcp = FastMCP("sop-tools")
+mcp = MCPServer("sop-tools")
 
 # Lazy-loaded embedder — an idle MCP pays no model-load cost.
 _embedder = None

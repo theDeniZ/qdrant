@@ -3,18 +3,19 @@
 A read-only corpus of **Bible verses** (11 translations) and **Ellen G. White**
 writings (12 languages), offered in three parts:
 
-1. **MCP server** (`app/`, Docker): nine lookup tools over Streamable HTTP, backed
-   by an existing Qdrant instance, with per-client API keys you create and revoke
+1. **MCP server** (`app/`, Docker): nine lookup tools and the skills that explain them,
+   over Streamable HTTP, backed by an existing Qdrant instance, with per-client API keys you create and revoke
    in a small admin UI. The keys work as a bearer header or through OAuth
    (claude.ai custom connectors).
-2. **Plugin** (`plugin/`): the connector plus four skills for users of the
-   corpus: `corpus-lookup`, `corpus-research`, `quote-verify`, `quote-translate`.
+2. **Skills** (`plugin/skills/`): `corpus-lookup`, `corpus-research`, `quote-verify`,
+   `quote-translate`. The server hands them out itself; the plugin that packs the same
+   files (`plugin/`) remains for clients that cannot load skills from a connector.
 3. **Project setup** (`docs/`): instructions for new projects and for adding this
    to existing ones (claude.ai and Claude Code).
 
 ```
 .
-├── app/                    MCP server + admin UI (Python, Starlette, FastMCP)
+├── app/                    MCP server + admin UI (Python, Starlette, `mcp` 2)
 │   └── pack/               stdlib-only .sopack reader used by the import service (format.py, contract.py)
 ├── sopack-rs/              `sopack` — the Rust CLI, the only packer (Homebrew tap: Formula/)
 ├── Dockerfile, docker-compose.yml, requirements.txt
@@ -44,7 +45,7 @@ writings (12 languages), offered in three parts:
 
 | Endpoint | Tools |
 |---|---|
-| `/mcp` | all nine |
+| `/mcp` | all nine, the skills and `skill_get` |
 | `/sop/mcp` | the six `sop_*` tools (drop-in for a `sop-tools` server) |
 | `/bible/mcp` | the three `bible_*` tools (drop-in for a `bible-tools` server) |
 | `/healthz` | liveness, no auth |
@@ -93,6 +94,15 @@ the key, so revoking the key ends them. The admin UI counts live OAuth sessions
 per key. `PUBLIC_URL` must be the exact public origin, because discovery
 metadata is built from it. Optional: `OAUTH_REDIRECT_URIS` (extra allowed
 callbacks), `OAUTH_ACCESS_TTL`, `OAUTH_REFRESH_TTL` (seconds).
+
+## Skills
+
+`app/skills.py` serves `plugin/skills/` on `/mcp` with the MCP Skills extension
+(`io.modelcontextprotocol/skills`, protocol 2026-07-28): `skills/list`, `skills/get` and
+`resources/read` of `skill://<name>/…`. The files are baked into the image, so a deploy
+updates the tools and their skills together. A client without the extension (scheduled
+tasks, `claude -p`, the Agent SDK, older apps) reads the same text with the `skill_get`
+tool. `/sop/mcp` and `/bible/mcp` serve no skills, because the skills need both tool families.
 
 ## Plugin and project setup
 

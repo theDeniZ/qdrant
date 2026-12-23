@@ -1,6 +1,7 @@
 .git
 .claude-plugin
-plugin
+plugin/*
+!plugin/skills
 references
 docs
 scripts

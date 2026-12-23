@@ -5,7 +5,7 @@ Standalone ``unittest`` — run with::
     cd /workspaces/sdarm/qdrant && ../.venv/bin/python3.11 -m app.tests.test_auth
 
 The MCP endpoints are stood in for by a trivial route, so no Qdrant, model or
-FastMCP is needed; only the auth layer is under test.
+MCP SDK is needed; only the auth layer is under test.
 """
 
 from __future__ import annotations

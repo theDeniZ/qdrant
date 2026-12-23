@@ -9,6 +9,8 @@ WORKDIR /srv
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 COPY app ./app
+# The usage skills the server hands out (app/skills.py).
+COPY plugin/skills ./plugin/skills
 # The embedding contract + calibration fixture — single source of truth,
 # shared byte-for-byte with the Rust `sopack` binary that writes packs.
 # Copied to the SAME relative path the repo uses (sopack-rs/contracts, sibling

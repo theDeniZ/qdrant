@@ -1,8 +1,9 @@
 """The usage skills, served by the MCP server itself (MCP Skills extension, SEP-2640).
 
 The skills describe this server's own tools, so they ship in the same image: a deploy
-updates both together, and nobody installs or re-uploads a zip. ``plugin/skills`` stays the
-one source (its ``references/`` copies come from ``scripts/build_plugin.py``).
+updates both together, and nobody installs or re-uploads anything. ``skills/<name>/SKILL.md``
+holds one skill; ``skills/references/*.md`` is shared, and every skill is served with all of it
+as its own ``references/``.
 
 * Clients with the extension list and load them natively (``skills/list``, ``skills/get``,
   ``resources/read`` of ``skill://<name>/…``).
@@ -21,13 +22,20 @@ from mcp.extensions.skills.server import Skills
 from mcp.server.mcpserver.exceptions import ToolError
 
 SKILLS_DIR = Path(os.environ.get("SKILLS_DIR")
-                  or Path(__file__).resolve().parent.parent / "plugin" / "skills")
+                  or Path(__file__).resolve().parent.parent / "skills")
 
 
 @lru_cache(maxsize=1)
 def catalog() -> SkillCatalog:
     """The skills of this image, validated once (a broken skill stops the start)."""
-    return SkillCatalog(SKILLS_DIR)
+    shared = {f"references/{p.name}": p.read_bytes().decode("utf-8")
+              for p in sorted((SKILLS_DIR / "references").glob("*.md"))}
+    files = {}
+    for main in sorted(SKILLS_DIR.glob("*/SKILL.md")):
+        name = main.parent.name
+        files[f"{name}/SKILL.md"] = main.read_bytes().decode("utf-8")
+        files |= {f"{name}/{path}": text for path, text in shared.items()}
+    return SkillCatalog(files)
 
 
 def extension() -> Skills:

@@ -1,10 +1,5 @@
 .git
-.claude-plugin
-plugin/*
-!plugin/skills
-references
 docs
-scripts
 dist
 **/__pycache__
 *.md

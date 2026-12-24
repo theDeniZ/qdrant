@@ -29,6 +29,7 @@ any port (Claude Code), plus ``OAUTH_REDIRECT_URIS`` (comma-separated, exact).
 from __future__ import annotations
 
 import base64
+import contextvars
 import hashlib
 import html
 import json
@@ -347,6 +348,9 @@ def routes(mcp_paths: list[str]) -> list[Route]:
 
 # ── bearer middleware ────────────────────────────────────────────────────────
 
+# The API key of the request being served: ``{id, name, limit_level}``.
+current_key: contextvars.ContextVar[dict | None] = contextvars.ContextVar("current_key", default=None)
+
 _OPEN_PREFIXES = ("/healthz", "/.well-known/", "/oauth/")
 
 
@@ -370,7 +374,7 @@ class ApiKeyMiddleware:
                     key = raw[7:].strip()
                 break
 
-        client = await anyio.to_thread.run_sync(keystore.verify, key)
+        client = await anyio.to_thread.run_sync(keystore.resolve, key)
         if client is None:
             path = scope["path"].rstrip("/") or "/"
             meta = f"{base_url_from_scope(scope)}/.well-known/oauth-protected-resource{path}"
@@ -382,5 +386,9 @@ class ApiKeyMiddleware:
                 (b"content-length", str(len(body)).encode())]})
             await send({"type": "http.response.body", "body": body})
             return
-        scope.setdefault("state", {})["api_key_name"] = client
-        await self.app(scope, receive, send)
+        scope.setdefault("state", {})["api_key_name"] = client["name"]
+        token = current_key.set(client)
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            current_key.reset(token)

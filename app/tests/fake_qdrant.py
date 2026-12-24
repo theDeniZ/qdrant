@@ -68,6 +68,7 @@ class FakeQdrant:
     def __init__(self):
         self.collections: dict[str, dict] = {}
         self.snapshots: dict[str, dict] = {}
+        self.api_key = ""       # when set, requests without it get a 401, as in Qdrant
         self._lock = threading.Lock()
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(self))
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
@@ -270,6 +271,12 @@ def _make_handler(store: FakeQdrant):
         def _route(self, method: str) -> None:
             segs = [s for s in urlsplit(self.path).path.split("/") if s]
             body = self._body() if method in ("POST", "PUT", "PATCH") else {}
+            if store.api_key and self.headers.get("api-key") != store.api_key:
+                self._error(401, "Must provide an API key")
+                return
+            if store.api_key and segs[-1:] == ["recover"] and body.get("api_key") != store.api_key:
+                self._error(400, "snapshot download refused: 401")
+                return
             try:
                 result, status = _dispatch(store, method, segs, body)
             except _NotFound as exc:

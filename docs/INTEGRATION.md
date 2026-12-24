@@ -143,4 +143,6 @@ and the rules from Block A.
 | Sign-in page says "Redirect URI not allowed" | A client other than claude.ai / Claude Code. Add its callback to `OAUTH_REDIRECT_URIS` |
 | `421 Invalid Host header` | `MCP_ALLOWED_HOSTS` is set but does not include the public host |
 | First `sop_lookup` / `bible_search` slow | Embedding model still loading after a restart (`WARM_EMBEDDER=1` preloads it) |
+| `rate limit reached` | The key used up its calls or search queries for this minute. Wait as long as the message says, or raise the key's level in the admin UI (README, "Limits and usage") |
+| Lookups fail with `401 … for url` | Qdrant wants an API key: set `QDRANT_API_KEY` on the server |
 | Tools listed but lookups time out | Container cannot reach `QDRANT_URL` |

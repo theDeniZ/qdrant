@@ -77,7 +77,7 @@ import pipeline's working dirs (`packs/`, `jobs/`, `uploads/`).
 
 In the admin UI you can create a named key (shown **once**), revoke it (takes
 effect on the next request), or delete a revoked key. Keys are stored as SHA-256
-hashes in `/data/keys.db`, and "Last used" shows which consumers are active.
+hashes in `/data/keys.db`. Give each consumer its own key: usage and limits are per key.
 Clients send `Authorization: Bearer qd_…`.
 
 **OAuth** (`app/auth.py`), for claude.ai, whose custom connectors only speak
@@ -90,6 +90,33 @@ the key, so revoking the key ends them. The admin UI counts live OAuth sessions
 per key. `PUBLIC_URL` must be the exact public origin, because discovery
 metadata is built from it. Optional: `OAUTH_REDIRECT_URIS` (extra allowed
 callbacks), `OAUTH_ACCESS_TTL`, `OAUTH_REFRESH_TTL` (seconds).
+
+## Limits and usage
+
+**Rate limit** (`app/ratelimit.py`), per key and minute: 120 tool calls and 300 search
+queries. A search query is one that runs the embedding model, and a batched `sop_lookup`
+counts once per query. A refused call returns a tool error that says how long to wait.
+Each key has a level in the admin UI: *standard*, *high* (five times as much) or
+*unlimited*. **Set a key that a server or batch job uses (such as the sbl server's) to
+*unlimited* or *high***: it sends many full batches in a row. `RATE_LIMIT_CALLS` and
+`RATE_LIMIT_SEARCHES` change the standard level; `0` switches that limit off. The counters
+are in memory, so a restart resets them.
+
+**Call log** (`app/calllog.py`): every tool call is stored in `/data/keys.db` with the key,
+tool, result, duration and shortened arguments, which include the text people search for.
+Admin UI → **Usage** shows counts per key, tool and day, and the log itself. Rows are
+deleted after `CALL_LOG_DAYS` (default 90; `0` keeps them). A deleted key's log stays.
+
+## Qdrant API key
+
+`QDRANT_API_KEY` (empty by default) is sent with every request to Qdrant: lookups, imports
+and snapshots. The header of the admin UI shows whether Qdrant answers and whether a key is
+set. To move a shared Qdrant to a key without downtime:
+
+1. Set `QDRANT_API_KEY` here and in every other consumer, and restart them. A Qdrant
+   without a key ignores it.
+2. Set the same key in Qdrant (`QDRANT__SERVICE__API_KEY`) and restart it.
+3. Check the admin UI's header: "Qdrant connected, API key set".
 
 ## Skills
 

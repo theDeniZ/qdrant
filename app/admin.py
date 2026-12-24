@@ -1,4 +1,4 @@
-"""Admin UI — key management + corpus import pipeline.
+"""Admin UI — keys, usage and the corpus import pipeline (routes; HTML in ``admin_views.py``).
 
 Served on a separate port (``ADMIN_PORT``, default 8081) that is meant to be
 reachable from the hosting machine / LAN (not necessarily just localhost),
@@ -6,9 +6,10 @@ never via the public proxy. Protected by HTTP Basic auth with
 ``ADMIN_PASSWORD`` (any username). Every mutating route additionally requires
 a same-origin ``Origin`` header against CSRF.
 
-Two areas:
+Three areas:
 
-* ``/`` — API-key management (unchanged from before the import pipeline).
+* ``/`` — API keys and their rate-limit level.
+* ``/usage`` — call counts and the call log (``app/calllog.py``).
 * ``/import`` — chunked pack upload, pack library, and import jobs. The wire
   contract for every ``/import/...`` route is docs/IMPORT-API.md; this module
   implements it exactly, calling ``app/uploads.py`` (owned here) for upload
@@ -19,18 +20,20 @@ Two areas:
 from __future__ import annotations
 
 import base64
-import html
 import os
 import secrets
-from datetime import datetime
+import time
 from pathlib import Path
 
+import anyio
+import requests
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
-from . import import_service, keystore, uploads
+from . import (admin_views as views, calllog, import_service, keystore, qdrant_auth, ratelimit,
+               uploads)
 
 _PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 _PUBLIC_URL = os.environ.get("PUBLIC_URL", "https://qdrant.example.com").rstrip("/")
@@ -40,6 +43,7 @@ _PUBLIC_URL = os.environ.get("PUBLIC_URL", "https://qdrant.example.com").rstrip(
 # a documented disk convention (docs/IMPORT-API.md §4), not a seam function.
 _JOBS_DIR = os.environ.get("JOBS_DIR", "/data/jobs")
 _STATIC_DIR = Path(__file__).parent / "static"
+_STATIC = {"import.js": "text/javascript", "admin.js": "text/javascript", "admin.css": "text/css"}
 
 _STAGES = ["open", "contract", "probe", "preflight", "snapshot", "undo",
            "upsert", "indexes", "verify", "report"]
@@ -107,85 +111,18 @@ async def _json_body(request: Request) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _fmt(ts: float | None) -> str:
-    return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M") if ts else "—"
+# ── key management ──────────────────────────────────────────────────────────
 
-
-_CSS = """
-body{font:15px system-ui,sans-serif;max-width:900px;margin:2rem auto;padding:0 1rem;color:#222}
-table{border-collapse:collapse;width:100%}td,th{padding:.45rem;border-bottom:1px solid #ddd;text-align:left}
-.revoked{color:#999;text-decoration:line-through}.new{background:#e8f6e8;border:1px solid #9c9;padding:1rem;margin:1rem 0}
-code{background:#f3f3f3;padding:.15rem .3rem;word-break:break-all}button{cursor:pointer}form{display:inline}
-"""
-
-_IMPORT_CSS = """
-.dropzone{border:2px dashed #999;border-radius:8px;padding:2rem;text-align:center;color:#666;cursor:pointer}
-.dropzone.drag{border-color:#39c;background:#eef6ff;color:#222}
-progress{width:100%;height:1.1rem}
-.stagelist{list-style:none;padding:0;display:flex;flex-wrap:wrap;gap:.4rem;margin:.5rem 0}
-.stage{padding:.25rem .6rem;border-radius:999px;background:#eee;border:1px solid #ccc;font-size:.85rem}
-.stage.running{background:#fff6d6;border-color:#e0c200}
-.stage.ok{background:#e8f6e8;border-color:#9c9}
-.stage.failed{background:#fde3e3;border-color:#c66}
-.stage.skipped{background:#f0f0f0;color:#999;text-decoration:line-through}
-.warn{color:#b00;font-weight:600}
-#log-view{background:#111;color:#ddd;font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;
-  padding:.75rem;height:220px;overflow:auto;white-space:pre-wrap;border-radius:6px}
-.manifest{background:#f7f7f7;border:1px solid #ddd;border-radius:6px;padding:.75rem;margin:.5rem 0}
-.manifest table{width:auto}.manifest td,.manifest th{border:none;padding:.15rem .75rem .15rem 0}
-.row{display:flex;gap:.75rem;align-items:center;flex-wrap:wrap;margin:.5rem 0}
-.hidden{display:none}
-small.muted{color:#888}
-"""
-
-
-# ── key management (unchanged) ───────────────────────────────────────────────
-
-def _page(new_key: tuple[str, str] | None = None, error: str = "") -> HTMLResponse:
-    rows = []
-    sessions = keystore.oauth_sessions()
-    for k in keystore.list_keys():
-        revoked = k["revoked_at"] is not None
-        action = (
-            f'<form method="post" action="/keys/{k["id"]}/delete" onsubmit="return confirm(\'Delete?\')">'
-            f'<button>Delete</button></form>' if revoked else
-            f'<form method="post" action="/keys/{k["id"]}/revoke" onsubmit="return confirm(\'Revoke?\')">'
-            f'<button>Revoke</button></form>'
-        )
-        rows.append(
-            f'<tr class="{"revoked" if revoked else ""}"><td>{html.escape(k["name"])}</td>'
-            f'<td><code>{html.escape(k["prefix"])}…</code></td><td>{_fmt(k["created_at"])}</td>'
-            f'<td>{_fmt(k["last_used_at"])}</td><td>{sessions.get(k["id"], 0) or ""}</td>'
-            f'<td>{_fmt(k["revoked_at"])}</td><td>{action}</td></tr>'
-        )
-    banner = ""
-    if new_key:
-        name, key = (html.escape(x) for x in new_key)
-        banner = (
-            f'<div class="new"><b>Key "{name}" created — copy it now, it is not shown again.</b>'
-            f'<p>Key: <code>{key}</code></p>'
-            f'<p>Connector URL: <code>{_PUBLIC_URL}/mcp</code> (or <code>/sop/mcp</code>, <code>/bible/mcp</code>)</p>'
-            f'<p>Header clients (Claude Code, …): <code>Authorization: Bearer {key}</code></p>'
-            f'<p>claude.ai custom connector (OAuth): Advanced settings → OAuth Client ID '
-            f'<code>bible-sop</code> (any value), OAuth Client Secret <code>{key}</code>. '
-            f'Or leave both empty and paste the key on the sign-in page.</p></div>'
-        )
-    err = f'<p style="color:#b00">{html.escape(error)}</p>' if error else ""
-    body = f"""<!doctype html><meta charset="utf-8"><title>Qdrant MCP keys</title><style>{_CSS}</style>
-<h1>Qdrant MCP — API keys</h1>
-<p><a href="/import">Import corpus →</a></p>
-{banner}{err}
-<form method="post" action="/keys"><input name="name" placeholder="Key name" required maxlength="80">
-<button>Create key</button></form>
-<table><tr><th>Name</th><th>Prefix</th><th>Created</th><th>Last used</th><th>OAuth sessions</th><th>Revoked</th><th></th></tr>
-{''.join(rows) or '<tr><td colspan=6>No keys yet.</td></tr>'}</table>"""
-    return HTMLResponse(body)
+def _keys(new_key: tuple[str, str] | None = None, error: str = "") -> HTMLResponse:
+    return HTMLResponse(views.keys_page(
+        keystore.list_keys(), keystore.oauth_sessions(),
+        calllog.totals_by_key(time.time() - 86400), _PUBLIC_URL, new_key=new_key, error=error))
 
 
 async def index(request: Request) -> Response:
     if not _authorized(request):
         return _challenge()
-    return _page()
+    return _keys()
 
 
 async def create_key(request: Request) -> Response:
@@ -198,8 +135,8 @@ async def create_key(request: Request) -> Response:
         key = keystore.create(name)
     except Exception as exc:  # empty or duplicate name
         msg = "A key with that name already exists." if "UNIQUE" in str(exc) else str(exc)
-        return _page(error=msg)
-    return _page(new_key=(name.strip(), key))
+        return _keys(error=msg)
+    return _keys(new_key=(name.strip(), key))
 
 
 async def revoke_key(request: Request) -> Response:
@@ -220,86 +157,82 @@ async def delete_key(request: Request) -> Response:
     return RedirectResponse("/", status_code=303)
 
 
-# ── import: page + static asset ─────────────────────────────────────────────
+async def limit_key(request: Request) -> Response:
+    if (resp := _guard(request, mutating=True)) is not None:
+        return resp
+    level = str((await request.form()).get("level", ""))
+    if level not in ratelimit.LEVELS:
+        return Response("Unknown limit level", status_code=400)
+    keystore.set_limit(int(request.path_params["key_id"]), level)
+    return RedirectResponse("/", status_code=303)
 
-def _import_html() -> HTMLResponse:
-    stage_lis = "".join(f'<li id="stage-{s}" class="stage pending">{s}</li>' for s in _STAGES)
-    body = f"""<!doctype html><meta charset="utf-8"><title>Qdrant MCP — Import</title>
-<style>{_CSS}{_IMPORT_CSS}</style>
-<h1>Corpus import</h1>
-<p><a href="/">← API keys</a></p>
 
-<h2>1. Upload a .sopack</h2>
-<div id="dropzone" class="dropzone" tabindex="0">Drop a .sopack file here, or click to choose one.</div>
-<input type="file" id="file-input" accept=".sopack" class="hidden">
-<div class="row"><progress id="upload-bar" value="0" max="100"></progress>
-<span id="upload-label"></span></div>
+# ── usage + call log ─────────────────────────────────────────────────────────
 
-<div id="manifest-summary"></div>
+def _int(value: str | None) -> int | None:
+    # 2**63: SQLite's integer range
+    return int(value) if value and value.isascii() and value.isdigit() and int(value) < 2**63 else None
 
-<div class="row">
-  <label><input type="checkbox" id="allow-overwrite"> Allow overwrite</label>
-  <label title="Import a new book code even though a live book has the same title and author (a separate volume or edition)"><input type="checkbox" id="allow-same-title"> Allow same title</label>
-  <span class="warn">Off by default. Turning this on lets the import replace points that
-  already exist in the collection — only enable it if that is exactly what you intend.</span>
-</div>
-<div class="row">
-  <button id="dry-run-btn" disabled>Dry run</button>
-  <button id="import-btn" disabled>Import</button>
-</div>
 
-<h2>2. Job</h2>
-<div id="job-panel">
-  <p id="job-status"><small class="muted">No job running.</small></p>
-  <progress id="job-bar" value="0" max="100"></progress>
-  <ul id="stage-list" class="stagelist">{stage_lis}</ul>
-  <div id="log-view"></div>
-</div>
+async def usage_page(request: Request) -> Response:
+    if (resp := _guard(request)) is not None:
+        return resp
+    q = request.query_params
+    span = q.get("range") if q.get("range") in views.RANGES else "7d"
+    outcome = q.get("outcome", "") if q.get("outcome") in calllog.OUTCOMES else ""
+    flt = {"key_id": _int(q.get("key")), "tool": q.get("tool", "")[:64], "outcome": outcome}
 
-<h2>3. Packs</h2>
-<table id="packs-table"><thead><tr><th>Pack</th><th>Name</th><th>Profile</th><th>Points</th>
-<th>Books</th><th>Size</th><th>Uploaded</th><th>Imported by</th><th></th></tr></thead>
-<tbody><tr><td colspan="9"><small class="muted">Loading…</small></td></tr></tbody></table>
+    def build() -> str:
+        _, seconds, bucket = views.RANGES[span]
+        now = time.time()
+        # Whole buckets only, so that the first bar is not cut off.
+        since = (int(now // bucket) - seconds // bucket + 1) * bucket
+        rows, more = calllog.calls(since=since, before_id=_int(q.get("before")), **flt)
+        return views.usage_page(calllog.usage(since, bucket, now=now, **flt), rows, more,
+                                calllog.known_names(), span, flt)
 
-<h2>4. Delete books</h2>
-<p><small class="muted">Removes every point of a book (one language). A snapshot and an undo
-ledger are taken first, so the job's <b>Rollback</b> puts the books back.</small></p>
-<div class="row">
-  <label>Language <input id="del-lang" value="en" size="4"></label>
-  <label>Book codes <input id="del-codes" placeholder="BAB, MON, MSp, SYPT" size="32"></label>
-  <button id="del-lookup-btn">Look up</button>
-</div>
-<div id="del-preview"></div>
-<div class="row">
-  <label title="Delete an English book even though a translation names it as its book_pair"><input type="checkbox" id="del-allow-paired"> Allow deleting the original of a live translation</label>
-  <button id="del-btn" disabled>Delete books</button>
-</div>
+    return HTMLResponse(await anyio.to_thread.run_sync(build))
 
-<h2>5. Jobs</h2>
-<table id="jobs-table"><thead><tr><th>Job</th><th>Pack</th><th>Mode</th><th>Status</th>
-<th>Stage</th><th>Created</th><th>Operator</th><th></th></tr></thead>
-<tbody><tr><td colspan="8"><small class="muted">Loading…</small></td></tr></tbody></table>
 
-<script src="/static/import.js"></script>"""
-    return HTMLResponse(body)
+# ── store status (page header) ───────────────────────────────────────────────
 
+def _store_status() -> dict:
+    url = os.environ.get("QDRANT_URL", "http://localhost:6333").rstrip("/")
+    out = {"url": url, "api_key": bool(qdrant_auth.api_key()), "ok": False}
+    try:
+        r = requests.get(f"{url}/collections", headers=qdrant_auth.headers(), timeout=5)
+    except requests.RequestException:
+        return {**out, "detail": "Qdrant not reachable"}
+    if r.status_code in (401, 403):
+        return {**out, "detail": "Qdrant refuses access"}
+    if r.status_code != 200:
+        return {**out, "detail": f"Qdrant answers HTTP {r.status_code}"}
+    return {**out, "ok": True, "detail": "Qdrant connected"}
+
+
+async def status(request: Request) -> Response:
+    if (resp := _guard(request)) is not None:
+        return resp
+    return JSONResponse(await anyio.to_thread.run_sync(_store_status))
+
+
+# ── import: page + static assets ────────────────────────────────────────────
 
 async def import_page(request: Request) -> Response:
     if not _authorized(request):
         return _challenge()
-    return _import_html()
+    return HTMLResponse(views.import_page(_STAGES))
 
 
-async def static_import_js(request: Request) -> Response:
+async def static_file(request: Request) -> Response:
     if not _authorized(request):
         return _challenge()
-    path = _STATIC_DIR / "import.js"
-    try:
-        content = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
+    name = request.path_params["name"]
+    if name not in _STATIC:
         return Response("not found", status_code=404)
-    # no-cache: a redeployed import.js must reach an already-open admin tab
-    return Response(content, media_type="text/javascript", headers={"Cache-Control": "no-cache"})
+    # no-cache: a redeployed asset must reach an already-open admin tab
+    return Response((_STATIC_DIR / name).read_text(encoding="utf-8"), media_type=_STATIC[name],
+                    headers={"Cache-Control": "no-cache"})
 
 
 # ── import: uploads ──────────────────────────────────────────────────────────
@@ -586,9 +519,12 @@ app = Starlette(routes=[
     Route("/keys", create_key, methods=["POST"]),
     Route("/keys/{key_id:int}/revoke", revoke_key, methods=["POST"]),
     Route("/keys/{key_id:int}/delete", delete_key, methods=["POST"]),
+    Route("/keys/{key_id:int}/limit", limit_key, methods=["POST"]),
+    Route("/usage", usage_page),
+    Route("/status", status),
 
     Route("/import", import_page),
-    Route("/static/import.js", static_import_js),
+    Route("/static/{name}", static_file),
 
     Route("/import/uploads", upload_create, methods=["POST"]),
     Route("/import/uploads/{upload_id}/parts/{n:int}", upload_put_part, methods=["PUT"]),

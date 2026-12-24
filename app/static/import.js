@@ -392,7 +392,8 @@
 
     function renderJobPanel(job) {
       jobStatus.innerHTML = "";
-      jobStatus.appendChild(el("b", { text: `${job.mode} — ${job.status}` }));
+      jobStatus.appendChild(el("b", { text: `${job.mode} ` }));
+      jobStatus.appendChild(el("span", { class: `badge ${job.status}`, text: job.status }));
       if (job.stage) jobStatus.appendChild(el("span", { text: ` (stage: ${job.stage})` }));
       if (job.error) jobStatus.appendChild(el("div", { class: "warn", text: job.error }));
 
@@ -528,6 +529,7 @@
       }
       for (const p of data.packs) {
         const delBtn = el("button", {
+          class: "danger",
           text: "Delete",
           onclick: async () => {
             if (!confirm(`Delete pack ${p.pack_id}? This does not touch anything already imported.`)) return;
@@ -617,13 +619,13 @@
           pollJob();
         }));
 
-        const actionsCell = el("td", {}, actions);
+        const actionsCell = el("td", {}, [el("div", { class: "actions" }, actions)]);
         jobsBody.appendChild(el("tr", {}, [
           el("td", {}, [el("code", { text: j.job_id })]),
           el("td", {}, [el("code", { text: j.kind === "delete"
             ? (j.books || []).map(delLabel).join(", ") : j.pack_id })]),
           el("td", { text: j.kind === "delete" ? "delete" : j.mode }),
-          el("td", { text: j.status }),
+          el("td", {}, [el("span", { class: `badge ${j.status}`, text: j.status })]),
           el("td", { text: j.stage || "—" }),
           el("td", { text: fmtTime(j.created_at) }),
           el("td", { text: j.operator || "—" }),

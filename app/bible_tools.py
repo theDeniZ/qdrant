@@ -11,7 +11,8 @@ Tools::
     bible_lookup(ref, bible?, numbering?)            — verses by OSIS ref/range/chapter/list
     bible_list_translations()                        — indexed translations + verse counts
 
-Configuration: set ``QDRANT_URL`` to override the default ``http://localhost:6333``.
+Configuration: set ``QDRANT_URL`` to override the default ``http://localhost:6333``,
+and ``QDRANT_API_KEY`` when that Qdrant needs a key.
 """
 
 from __future__ import annotations
@@ -31,6 +32,11 @@ except ImportError:
         from versification import has_mapping, remap_verse
     except ImportError:  # sdarm translator/ copy, next to the generator package
         from sdarm.core.bible.versification import has_mapping, remap_verse
+
+try:
+    from . import qdrant_auth
+except ImportError:  # run as a script from app/
+    import qdrant_auth
 
 _QDRANT_URL = os.environ.get("QDRANT_URL", "http://localhost:6333")
 _TIMEOUT_S = float(os.environ.get("BIBLE_TIMEOUT_S", "30"))
@@ -98,6 +104,7 @@ def bible_search(
     r = requests.post(
         f"{_QDRANT_URL}/collections/bibles/points/search",
         json=search_body,
+        headers=qdrant_auth.headers(),
         timeout=_TIMEOUT_S,
     )
     r.raise_for_status()
@@ -167,7 +174,7 @@ def _scroll_all(must: list[dict] | None = None, should: list[dict] | None = None
         if offset is not None:
             body["offset"] = offset
         r = requests.post(f"{_QDRANT_URL}/collections/bibles/points/scroll",
-                          json=body, timeout=_TIMEOUT_S)
+                          json=body, headers=qdrant_auth.headers(), timeout=_TIMEOUT_S)
         r.raise_for_status()
         result = r.json().get("result", {})
         points.extend(result.get("points", []))
@@ -178,7 +185,8 @@ def _scroll_all(must: list[dict] | None = None, should: list[dict] | None = None
 
 def _facet_bibles() -> list[dict]:
     r = requests.post(f"{_QDRANT_URL}/collections/bibles/facet",
-                      json={"key": "bible", "limit": 1000, "exact": True}, timeout=_TIMEOUT_S)
+                      json={"key": "bible", "limit": 1000, "exact": True},
+                      headers=qdrant_auth.headers(), timeout=_TIMEOUT_S)
     r.raise_for_status()
     return r.json().get("result", {}).get("hits", [])
 

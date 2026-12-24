@@ -18,7 +18,8 @@ Skills extension, and through the ``skill_get`` tool to every other client.
 
 Only the read tools of ``sop_tools`` / ``bible_tools`` are registered; the
 server talks to Qdrant with search/scroll/GET calls only, and every tool is
-annotated ``readOnlyHint`` so clients need not ask before calling it.
+annotated ``readOnlyHint`` so clients need not ask before calling it. Every tool
+call is rate-limited per key (``ratelimit.py``) and logged (``calllog.py``).
 """
 
 from __future__ import annotations
@@ -26,9 +27,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
+import json
 import logging
 import os
 import threading
+import time
 
 import anyio
 import uvicorn
@@ -40,7 +43,7 @@ from starlette.applications import Starlette
 from starlette.responses import PlainTextResponse
 from starlette.routing import Route
 
-from . import admin, auth, bible_tools, keystore, seed, skills, sop_tools
+from . import admin, auth, bible_tools, calllog, keystore, ratelimit, seed, skills, sop_tools
 
 log = logging.getLogger("qdrant-mcp")
 
@@ -94,8 +97,47 @@ _READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False,
                              idempotent_hint=True, open_world_hint=False)
 
 
+def _reported_error(result) -> str:
+    """The lookup tools return some failures as ``{"error": …}`` instead of raising."""
+    data = getattr(result, "structured_content", None)
+    if not isinstance(data, dict):
+        try:
+            data = json.loads(result.content[0].text)
+        except (AttributeError, IndexError, TypeError, ValueError):
+            return ""
+    return str(data["error"]) if isinstance(data, dict) and data.get("error") else ""
+
+
+class LoggedMCP(MCPServer):
+    """Applies the key's rate limit to every tool call and logs how the call ended."""
+
+    async def call_tool(self, name, arguments, context=None):
+        key = auth.current_key.get() or {"id": None, "name": "", "limit_level": "standard"}
+        searches = ratelimit.searches_in(name, arguments)
+        start = time.monotonic()
+        outcome, error = "error", "cancelled"       # what stands if the client goes away
+        try:
+            refused = ratelimit.check(key["id"], key["limit_level"], searches)
+            if refused:
+                outcome, error = "limited", refused
+                raise ToolError(refused)
+            result = await super().call_tool(name, arguments, context)
+            error = _reported_error(result)
+            outcome = "error" if error else "ok"
+            return result
+        except Exception as exc:
+            error = str(exc)
+            raise
+        finally:
+            with anyio.CancelScope(shield=True):
+                await anyio.to_thread.run_sync(functools.partial(
+                    calllog.record, key_id=key["id"], key_name=key["name"], endpoint=self.name,
+                    tool=name, outcome=outcome, searches=searches, error=error, args=arguments,
+                    duration_ms=int((time.monotonic() - start) * 1000)))
+
+
 def _build_mcp(name: str, tools, instructions: str, with_skills: bool = False) -> MCPServer:
-    mcp = MCPServer(name, instructions=instructions,
+    mcp = LoggedMCP(name, instructions=instructions,
                     extensions=[skills.extension()] if with_skills else [])
     for fn in tools:
         mcp.add_tool(_threaded(fn), annotations=_READ_ONLY)
@@ -129,6 +171,7 @@ SERVERS = [(_build_mcp(*spec), path) for path, spec in MCP_PATHS]
 @contextlib.asynccontextmanager
 async def _lifespan(app):
     keystore.init()
+    calllog.init()
     # The persistent volume outlives the image, so the import pipeline's
     # working directories are established here rather than in the Dockerfile —
     # an existing named volume never receives a rebuilt image's new
@@ -161,6 +204,7 @@ app = auth.ApiKeyMiddleware(_build_mcp_app())
 
 async def _serve() -> None:
     keystore.init()
+    calllog.init()
     mcp_port = int(os.environ.get("MCP_PORT", "8765"))
     admin_port = int(os.environ.get("ADMIN_PORT", "8081"))
     if not os.environ.get("ADMIN_PASSWORD"):

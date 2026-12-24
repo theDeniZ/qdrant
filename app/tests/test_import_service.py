@@ -182,6 +182,8 @@ class ImportServiceTestCase(unittest.TestCase):
         Path(os.environ["PACKS_DIR"]).mkdir(parents=True, exist_ok=True)
         self.qdrant = FakeQdrant()
         os.environ["QDRANT_URL"] = self.qdrant.url
+        # The whole pipeline runs against a Qdrant that insists on its key.
+        self.qdrant.api_key = os.environ["QDRANT_API_KEY"] = "test-qdrant-key"
         jobs.release_import_lock()
         # The `sop` collection is what every test targets, matching contract.py.
         self.qdrant.create_collection("sop", store_adapter.QDRANT_VECTOR_NAME, DIM,
@@ -193,7 +195,7 @@ class ImportServiceTestCase(unittest.TestCase):
         jobs.release_import_lock()
         self.qdrant.stop()
         shutil.rmtree(self._tmp, ignore_errors=True)
-        for k in ("JOBS_DIR", "PACKS_DIR", "QDRANT_URL"):
+        for k in ("JOBS_DIR", "PACKS_DIR", "QDRANT_URL", "QDRANT_API_KEY"):
             os.environ.pop(k, None)
 
     def _pack_path(self, pack_id="test-pack"):

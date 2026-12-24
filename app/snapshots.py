@@ -23,6 +23,8 @@ import os
 
 import requests
 
+from . import qdrant_auth
+
 DEFAULT_RETENTION = 5
 _TIMEOUT_S = float(os.environ.get("SNAPSHOT_TIMEOUT_S", "120"))
 _RESTORE_TIMEOUT_S = float(os.environ.get("SNAPSHOT_RESTORE_TIMEOUT_S", "900"))
@@ -43,7 +45,7 @@ def create(collection: str, qdrant_url: str | None = None, wait: bool = True) ->
     is written if this fails."""
     base = _qdrant_url(qdrant_url)
     try:
-        r = requests.post(f"{base}/collections/{collection}/snapshots",
+        r = requests.post(f"{base}/collections/{collection}/snapshots", headers=qdrant_auth.headers(),
                           params={"wait": "true" if wait else "false"}, timeout=_TIMEOUT_S)
     except requests.RequestException as exc:
         raise SnapshotError(f"snapshot create request failed: {exc}") from exc
@@ -57,7 +59,8 @@ def create(collection: str, qdrant_url: str | None = None, wait: bool = True) ->
 
 def list_snapshots(collection: str, qdrant_url: str | None = None) -> list[dict]:
     base = _qdrant_url(qdrant_url)
-    r = requests.get(f"{base}/collections/{collection}/snapshots", timeout=_TIMEOUT_S)
+    r = requests.get(f"{base}/collections/{collection}/snapshots",
+                     headers=qdrant_auth.headers(), timeout=_TIMEOUT_S)
     if r.status_code >= 300:
         raise SnapshotError(f"snapshot list failed: HTTP {r.status_code} {r.text[:400]}")
     return (r.json() or {}).get("result") or []
@@ -65,7 +68,8 @@ def list_snapshots(collection: str, qdrant_url: str | None = None) -> list[dict]
 
 def delete(collection: str, name: str, qdrant_url: str | None = None) -> None:
     base = _qdrant_url(qdrant_url)
-    r = requests.delete(f"{base}/collections/{collection}/snapshots/{name}", timeout=_TIMEOUT_S)
+    r = requests.delete(f"{base}/collections/{collection}/snapshots/{name}",
+                        headers=qdrant_auth.headers(), timeout=_TIMEOUT_S)
     if r.status_code >= 300 and r.status_code != 404:
         raise SnapshotError(f"snapshot delete failed: HTTP {r.status_code} {r.text[:400]}")
 
@@ -77,10 +81,14 @@ def restore(collection: str, name: str, qdrant_url: str | None = None,
     collection, losing anything written since)."""
     base = _qdrant_url(qdrant_url)
     location = f"{base}/collections/{collection}/snapshots/{name}"
+    body = {"location": location}
+    if qdrant_auth.api_key():      # Qdrant downloads from itself, which needs the key too
+        body["api_key"] = qdrant_auth.api_key()
     try:
         r = requests.put(f"{base}/collections/{collection}/snapshots/recover",
+                         headers=qdrant_auth.headers(),
                          params={"wait": "true" if wait else "false"},
-                         json={"location": location}, timeout=_RESTORE_TIMEOUT_S)
+                         json=body, timeout=_RESTORE_TIMEOUT_S)
     except requests.RequestException as exc:
         raise SnapshotError(f"snapshot restore request failed: {exc}") from exc
     if r.status_code >= 300:

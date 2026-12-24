@@ -7,6 +7,15 @@ services:
       # The Qdrant instance — the only store of corpus data and its metadata. The
       # MCP tools only read; the admin import pipeline is the only writer.
       - QDRANT_URL=http://10.10.10.10:6333
+      # API key of that Qdrant; empty = none is sent. A Qdrant without a key ignores
+      # it, so set it here and in every other consumer first, then in Qdrant.
+      - QDRANT_API_KEY=${QDRANT_API_KEY:-}
+      # Per key and minute (level "standard"; the admin UI raises or lifts it per key).
+      # A batched sop_lookup counts one search per query. 0 = no limit.
+      - RATE_LIMIT_CALLS=120
+      - RATE_LIMIT_SEARCHES=300
+      # Days the log of tool calls is kept (in /data/keys.db). 0 = forever.
+      - CALL_LOG_DAYS=90
       # Password for the key-management UI (any username). REQUIRED.
       - ADMIN_PASSWORD=change-me
       # Public base URL, used to print ready-to-paste connector URLs in the UI.

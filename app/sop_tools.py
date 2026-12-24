@@ -20,7 +20,8 @@ Tools::
     sop_parallel(code, para_key, lang?, ...)     — paragraph-level de<->en alignment
     sop_by_bible_ref(osis, lang?, limit?)        — paragraphs quoting a given verse (edition numbering)
 
-Configuration: set ``QDRANT_URL`` to override the default ``http://localhost:6333``.
+Configuration: set ``QDRANT_URL`` to override the default ``http://localhost:6333``,
+and ``QDRANT_API_KEY`` when that Qdrant needs a key.
 """
 
 from __future__ import annotations
@@ -33,6 +34,11 @@ from typing import Any
 import requests
 from mcp.server.mcpserver import MCPServer
 from fastembed import TextEmbedding
+
+try:
+    from . import qdrant_auth
+except ImportError:  # run as a script from app/
+    import qdrant_auth
 
 
 _QDRANT_URL  = os.environ.get("QDRANT_URL", "http://localhost:6333")
@@ -62,7 +68,7 @@ def _get_embedder() -> TextEmbedding:
 
 def _qdrant(path: str, body: dict) -> Any:
     r = requests.post(f"{_QDRANT_URL}/collections/{_COLLECTION}/{path}",
-                      json=body, timeout=_TIMEOUT_S)
+                      json=body, headers=qdrant_auth.headers(), timeout=_TIMEOUT_S)
     r.raise_for_status()
     return r.json().get("result")
 
@@ -587,7 +593,8 @@ def sop_by_bible_ref(osis: str, lang: str = "en", limit: int = 20) -> dict:
         ``{"error": "..."}`` if ``bible_refs`` is not indexed at all (it is, on
         the deployed collection — this guards a fresh or rebuilt instance).
     """
-    info = requests.get(f"{_QDRANT_URL}/collections/{_COLLECTION}", timeout=_TIMEOUT_S)
+    info = requests.get(f"{_QDRANT_URL}/collections/{_COLLECTION}",
+                        headers=qdrant_auth.headers(), timeout=_TIMEOUT_S)
     info.raise_for_status()
     schema = info.json().get("result", {}).get("payload_schema", {})
     if "bible_refs" not in schema:

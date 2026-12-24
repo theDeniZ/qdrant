@@ -35,6 +35,8 @@ from typing import Protocol
 
 import requests
 
+from . import qdrant_auth
+
 # ── Qdrant adapter config (SOPACK-AUTONOMY.md §3.2) ──────────────────────────
 #
 # Exactly what used to live in the contract's Profile.collection /
@@ -139,7 +141,8 @@ class QdrantAdapter:
 
     def _post(self, collection: str, path: str, body: dict, timeout: float | None = None):
         try:
-            r = requests.post(self._collection_url(collection, path), json=body,
+            r = requests.post(self._collection_url(collection, path),
+                              headers=qdrant_auth.headers(), json=body,
                               timeout=timeout or self.timeout_s)
         except requests.RequestException as exc:
             raise AdapterError(f"POST {collection}/{path}: {exc}") from exc
@@ -150,7 +153,8 @@ class QdrantAdapter:
     def _put(self, collection: str, path: str, body: dict, params: dict | None = None,
              timeout: float | None = None):
         try:
-            r = requests.put(self._collection_url(collection, path), json=body, params=params,
+            r = requests.put(self._collection_url(collection, path),
+                             headers=qdrant_auth.headers(), json=body, params=params,
                              timeout=timeout or self.timeout_s)
         except requests.RequestException as exc:
             raise AdapterError(f"PUT {collection}/{path}: {exc}") from exc
@@ -163,7 +167,8 @@ class QdrantAdapter:
     def ensure_collection(self, profile_name: str, dim: int) -> None:
         collection = collection_for(profile_name)
         try:
-            r = requests.get(self._collection_url(collection), timeout=self.timeout_s)
+            r = requests.get(self._collection_url(collection),
+                             headers=qdrant_auth.headers(), timeout=self.timeout_s)
         except requests.RequestException as exc:
             raise AdapterError(f"GET {collection}: {exc}") from exc
         if r.status_code == 404:
@@ -187,7 +192,8 @@ class QdrantAdapter:
     def create_scratch_collection(self, collection: str, dim: int) -> None:
         body = {"vectors": {QDRANT_VECTOR_NAME: {"size": dim, "distance": QDRANT_DISTANCE}}}
         try:
-            r = requests.put(self._collection_url(collection), json=body, timeout=self.timeout_s)
+            r = requests.put(self._collection_url(collection),
+                             headers=qdrant_auth.headers(), json=body, timeout=self.timeout_s)
         except requests.RequestException as exc:
             raise AdapterError(f"PUT {collection}: {exc}") from exc
         if r.status_code >= 300:
@@ -195,7 +201,8 @@ class QdrantAdapter:
 
     def delete_collection(self, collection: str) -> None:
         try:
-            requests.delete(self._collection_url(collection), timeout=self.timeout_s)
+            requests.delete(self._collection_url(collection),
+                            headers=qdrant_auth.headers(), timeout=self.timeout_s)
         except requests.RequestException:
             pass  # best-effort: scratch-collection cleanup only
 
@@ -267,7 +274,8 @@ class QdrantAdapter:
 
     def get_fingerprint(self, collection: str) -> str | None:
         try:
-            r = requests.get(self._collection_url(collection), timeout=self.timeout_s)
+            r = requests.get(self._collection_url(collection),
+                             headers=qdrant_auth.headers(), timeout=self.timeout_s)
         except requests.RequestException as exc:
             raise AdapterError(f"GET {collection}: {exc}") from exc
         if r.status_code == 404:
@@ -279,7 +287,7 @@ class QdrantAdapter:
 
     def set_fingerprint(self, collection: str, sha256: str) -> None:
         try:
-            r = requests.patch(self._collection_url(collection),
+            r = requests.patch(self._collection_url(collection), headers=qdrant_auth.headers(),
                                json={"metadata": {self.FINGERPRINT_KEY: sha256}},
                                timeout=self.timeout_s)
         except requests.RequestException as exc:

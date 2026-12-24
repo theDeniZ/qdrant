@@ -42,8 +42,11 @@ def init() -> None:
                 prefix       TEXT NOT NULL,
                 created_at   REAL NOT NULL,
                 revoked_at   REAL,
-                last_used_at REAL
+                last_used_at REAL,
+                limit_level  TEXT NOT NULL DEFAULT 'standard'     -- app/ratelimit.py
             )""")
+        if "limit_level" not in {r["name"] for r in c.execute("PRAGMA table_info(api_keys)")}:
+            c.execute("ALTER TABLE api_keys ADD COLUMN limit_level TEXT NOT NULL DEFAULT 'standard'")
         c.execute("""
             CREATE TABLE IF NOT EXISTS oauth_tokens (
                 token_hash   TEXT PRIMARY KEY,
@@ -86,10 +89,16 @@ def delete(key_id: int) -> None:
             c.execute("DELETE FROM oauth_tokens WHERE key_id=?", (key_id,))
 
 
+def set_limit(key_id: int, level: str) -> None:
+    """Set the key's rate-limit level (``ratelimit.LEVELS``); applies to its next call."""
+    with _lock, _conn() as c:
+        c.execute("UPDATE api_keys SET limit_level=? WHERE id=?", (level, key_id))
+
+
 def list_keys() -> list[dict]:
     with _conn() as c:
         return [dict(r) for r in c.execute("SELECT id, name, prefix, created_at, revoked_at, "
-                                           "last_used_at FROM api_keys ORDER BY created_at DESC")]
+                                           "last_used_at, limit_level FROM api_keys ORDER BY created_at DESC")]
 
 
 def _touch(c: sqlite3.Connection, key_id: int) -> None:
@@ -109,24 +118,25 @@ def key_id(key: str) -> int | None:
     return row["id"] if row else None
 
 
-def verify(key: str) -> str | None:
-    """Return the key's name if *key* is a valid API key or an unexpired OAuth
+def resolve(key: str) -> dict | None:
+    """Return the key's ``{id, name, limit_level}`` if *key* is a valid API key or an unexpired OAuth
     access token of one, and the key is not revoked; else None."""
     if not key:
         return None
     with _conn() as c:
         if key.startswith(ACCESS_PREFIX):
             row = c.execute(
-                "SELECT k.id, k.name FROM oauth_tokens t JOIN api_keys k ON k.id = t.key_id "
+                "SELECT k.id, k.name, k.limit_level FROM oauth_tokens t JOIN api_keys k ON k.id = t.key_id "
                 "WHERE t.token_hash=? AND t.kind='access' AND t.expires_at>? "
                 "AND k.revoked_at IS NULL", (_hash(key), time.time())).fetchone()
         else:
-            row = c.execute("SELECT id, name FROM api_keys WHERE key_hash=? AND revoked_at IS NULL",
+            row = c.execute("SELECT id, name, limit_level FROM api_keys "
+                            "WHERE key_hash=? AND revoked_at IS NULL",
                             (_hash(key),)).fetchone()
         if row is None:
             return None
         _touch(c, row["id"])
-    return row["name"]
+    return dict(row)
 
 
 # ── OAuth tokens ─────────────────────────────────────────────────────────────

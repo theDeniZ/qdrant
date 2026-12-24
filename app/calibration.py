@@ -36,6 +36,8 @@ from pathlib import Path
 
 import requests
 
+from . import qdrant_auth
+
 _TIMEOUT_S = 30.0
 
 # Fixed selection plan (SOPACK-2-FORMAT.md §3): 16 entries — EGW en + de,
@@ -55,7 +57,7 @@ class CalibrationExportError(Exception):
 def _post(qdrant_url: str, collection: str, path: str, body: dict) -> dict:
     url = f"{qdrant_url.rstrip('/')}/collections/{collection}/{path}"
     try:
-        r = requests.post(url, json=body, timeout=_TIMEOUT_S)
+        r = requests.post(url, headers=qdrant_auth.headers(), json=body, timeout=_TIMEOUT_S)
     except requests.RequestException as exc:
         raise CalibrationExportError(f"POST {url}: {exc}") from exc
     if r.status_code >= 300:

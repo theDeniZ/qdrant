@@ -930,10 +930,19 @@ def _cleanup(ctx: _Ctx, job_id: str) -> None:
                             f"could not drop scratch collection {ctx.target_collection}: {exc}")
 
 
+def _end(job_id: str, **fields) -> None:
+    """Save a job's final state and free the import lock as one step: whoever
+    sees the final status may start the next job or a rollback right away."""
+    with jobs._lock:        # try_acquire_import_lock waits for it
+        try:
+            jobs.update(job_id, **fields)
+        finally:
+            jobs.release_import_lock()
+
+
 def _finish(job_id: str, ctx: _Ctx, *, status: str, error: str | None = None) -> None:
-    jobs.update(job_id, status=status, finished_at=jobs.now_iso(), error=error)
     _cleanup(ctx, job_id)
-    jobs.release_import_lock()
+    _end(job_id, status=status, finished_at=jobs.now_iso(), error=error)
 
 
 def _run(job_id: str) -> None:
@@ -1118,14 +1127,12 @@ def _do_rollback(job_id: str) -> None:
 
         invalidate_book_cache()
 
-        jobs.update(job_id, status="rolled_back", finished_at=jobs.now_iso(),
-                   rollback={"available": False, "performed_at": jobs.now_iso()})
+        _end(job_id, status="rolled_back", finished_at=jobs.now_iso(),
+             rollback={"available": False, "performed_at": jobs.now_iso()})
     except Exception as exc:
-        jobs.update(job_id, status="failed", error=f"rollback: {exc}")
         jobs.append_log(job_id, "rollback", "error", str(exc))
+        _end(job_id, status="failed", error=f"rollback: {exc}")
         raise
-    finally:
-        jobs.release_import_lock()
 
 
 def rollback(job_id: str) -> None:

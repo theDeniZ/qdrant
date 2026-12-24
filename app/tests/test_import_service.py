@@ -31,6 +31,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 import zipfile
 from pathlib import Path
 
@@ -252,6 +253,27 @@ class TestProbeRejection(ImportServiceTestCase):
         job = self._wait_terminal(job_id)
         self.assertEqual(jobs.stage_entry(job, "probe")["status"], "ok")
         self.assertIn("1.00000", jobs.stage_entry(job, "probe")["detail"])
+
+
+class TestLockIsFreeOnceAJobIsTerminal(ImportServiceTestCase):
+    def test_no_busy_after_the_final_status_is_visible(self):
+        """Whoever sees a job end may start the next one or roll it back at once."""
+        cid, vec = self._seed_canary()
+        _build_pack(self._pack_path(), canary_ids=[cid], canary_vectors=[vec])
+        real = jobs.release_import_lock
+
+        def slow_release():
+            time.sleep(0.3)         # widen the gap between "status saved" and "lock released"
+            real()
+
+        with mock.patch.object(jobs, "release_import_lock", slow_release):
+            job_id = import_service.start_job("test-pack", "apply", False, "tester")
+            self.assertEqual(self._wait_terminal(job_id)["status"], "ok")
+            import_service.rollback(job_id)
+            deadline = time.time() + 5
+            while import_service.get_job(job_id)["status"] != "rolled_back" and time.time() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(jobs.try_acquire_import_lock("next"))
 
 
 class TestSnapshotFailureAborts(ImportServiceTestCase):

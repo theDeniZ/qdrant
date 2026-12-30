@@ -26,8 +26,12 @@ import requests
 from . import qdrant_auth
 
 DEFAULT_RETENTION = 5
-_TIMEOUT_S = float(os.environ.get("SNAPSHOT_TIMEOUT_S", "120"))
-_RESTORE_TIMEOUT_S = float(os.environ.get("SNAPSHOT_RESTORE_TIMEOUT_S", "900"))
+# Qdrant answers a create or a recover only once the whole collection is written, and
+# sends nothing before that, so these must cover the full copy of the largest one
+# (``sop``: over 1.6 million points in 2026-12, which no longer fits in 120 s).
+_CONNECT_TIMEOUT_S = 10.0       # an unreachable Qdrant still fails at once
+_TIMEOUT_S = float(os.environ.get("SNAPSHOT_TIMEOUT_S") or "1800")
+_RESTORE_TIMEOUT_S = float(os.environ.get("SNAPSHOT_RESTORE_TIMEOUT_S") or "3600")
 
 
 class SnapshotError(Exception):
@@ -46,7 +50,13 @@ def create(collection: str, qdrant_url: str | None = None, wait: bool = True) ->
     base = _qdrant_url(qdrant_url)
     try:
         r = requests.post(f"{base}/collections/{collection}/snapshots", headers=qdrant_auth.headers(),
-                          params={"wait": "true" if wait else "false"}, timeout=_TIMEOUT_S)
+                          params={"wait": "true" if wait else "false"},
+                          timeout=(_CONNECT_TIMEOUT_S, _TIMEOUT_S))
+    except requests.ReadTimeout as exc:
+        raise SnapshotError(
+            f"snapshot of {collection} not finished after {_TIMEOUT_S:.0f} s "
+            "(SNAPSHOT_TIMEOUT_S). Qdrant may still be writing it: before a retry, check its "
+            "snapshot list, disk space and load") from exc
     except requests.RequestException as exc:
         raise SnapshotError(f"snapshot create request failed: {exc}") from exc
     if r.status_code >= 300:
@@ -88,7 +98,7 @@ def restore(collection: str, name: str, qdrant_url: str | None = None,
         r = requests.put(f"{base}/collections/{collection}/snapshots/recover",
                          headers=qdrant_auth.headers(),
                          params={"wait": "true" if wait else "false"},
-                         json=body, timeout=_RESTORE_TIMEOUT_S)
+                         json=body, timeout=(_CONNECT_TIMEOUT_S, _RESTORE_TIMEOUT_S))
     except requests.RequestException as exc:
         raise SnapshotError(f"snapshot restore request failed: {exc}") from exc
     if r.status_code >= 300:

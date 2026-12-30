@@ -118,6 +118,14 @@ set. To move a shared Qdrant to a key without downtime:
 2. Set the same key in Qdrant (`QDRANT__SERVICE__API_KEY`) and restart it.
 3. Check the admin UI's header: "Qdrant connected, API key set".
 
+## Snapshots
+
+Every import and book delete first takes a full snapshot of the collection, and writes nothing
+if that fails. Qdrant answers only when the snapshot is complete, so the time grows with the
+corpus. `SNAPSHOT_TIMEOUT_S` (default 1800) and `SNAPSHOT_RESTORE_TIMEOUT_S` (default 3600)
+are the limits. After a timeout Qdrant may still finish the snapshot. Old snapshots are **not**
+deleted automatically: each one is a full copy, so check Qdrant's disk from time to time.
+
 ## Skills
 
 `app/skills.py` serves `skills/` on `/mcp` with the MCP Skills extension

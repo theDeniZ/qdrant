@@ -107,12 +107,12 @@ def restore(collection: str, name: str, qdrant_url: str | None = None,
 
 
 def prune(collection: str, keep: int = DEFAULT_RETENTION,
-          qdrant_url: str | None = None) -> list[str]:
-    """Delete all but the *keep* most recent snapshots of *collection*.
-    Returns the names deleted."""
+          qdrant_url: str | None = None, protect: str | None = None) -> list[str]:
+    """Delete all but the *keep* most recent snapshots of *collection*; *protect* (the
+    one just made) counts as the newest whatever its time says. Returns the names deleted."""
     snaps = list_snapshots(collection, qdrant_url)
-    snaps.sort(key=lambda s: s.get("creation_time") or "", reverse=True)
-    doomed = snaps[keep:]
+    snaps.sort(key=lambda s: (s["name"] == protect, s.get("creation_time") or ""), reverse=True)
+    doomed = snaps[max(keep, 1):]
     for s in doomed:
         delete(collection, s["name"], qdrant_url)
     return [s["name"] for s in doomed]

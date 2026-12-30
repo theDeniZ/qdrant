@@ -11,6 +11,7 @@ from unittest import mock
 import requests
 
 from app import snapshots
+from app.tests.fake_qdrant import FakeQdrant
 
 
 class SnapshotTimeoutTest(unittest.TestCase):
@@ -32,6 +33,17 @@ class SnapshotTimeoutTest(unittest.TestCase):
             with self.assertRaisesRegex(snapshots.SnapshotError,
                                         "SNAPSHOT_TIMEOUT_S.*may still be writing"):
                 snapshots.create("sop", "http://q")
+
+    def test_prune_keeps_the_newest_and_the_protected_one(self):
+        q = FakeQdrant()
+        self.addCleanup(q.stop)
+        q.create_collection("sop", "dense")
+        names = [snapshots.create("sop", q.url)["name"] for _ in range(7)]
+        # names[0] is the oldest by time; protected, it counts as the newest
+        gone = snapshots.prune("sop", 5, q.url, protect=names[0])
+        self.assertEqual(sorted(gone), sorted(names[1:3]))
+        left = [s["name"] for s in snapshots.list_snapshots("sop", q.url)]
+        self.assertEqual(sorted(left), sorted([names[0], *names[3:]]))
 
 
 if __name__ == "__main__":

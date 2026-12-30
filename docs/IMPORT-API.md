@@ -136,6 +136,9 @@ exactly. The job carries `books` and `allow_paired`; `counts` is `{"deleted", "b
 }
 ```
 
+`snapshot.deleted: true` means that the snapshot was removed (the newest 5 are kept); it can no
+longer be restored.
+
 `status` ∈ `queued · running · ok · failed · cancelled · interrupted · rolled_back`.
 Stage `status` ∈ `pending · running · ok · failed · skipped`.
 

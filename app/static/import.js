@@ -604,7 +604,7 @@
             catch (e) { alert(e.message); }
           }));
         }
-        if (j.snapshot && j.snapshot.name) {
+        if (j.snapshot && j.snapshot.name && !j.snapshot.deleted) {
           actions.push(jobActionButton("Restore snapshot", async () => {
             const typed = prompt(`Type the snapshot name to confirm restore:\n${j.snapshot.name}`);
             if (typed !== j.snapshot.name) { if (typed !== null) alert("Snapshot name did not match — not restored."); return; }

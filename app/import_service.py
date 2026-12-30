@@ -550,7 +550,34 @@ def _stage_snapshot(ctx: _Ctx, job_id: str) -> dict:
         # Nothing is written if this fails — that is the whole point.
         raise StageFailure("snapshot", str(exc)) from exc
     jobs.update(job_id, snapshot={"name": snap.get("name"), "size": snap.get("size")})
+    _prune_snapshots(ctx.collection, job_id, snap["name"])
     return {"detail": snap.get("name")}
+
+
+def _prune_snapshots(collection: str, job_id: str, newest: str) -> None:
+    """Keep the newest ``snapshots.DEFAULT_RETENTION`` snapshots of *collection*, and
+    mark the jobs whose snapshot went, so none offers a restore that cannot work. The
+    new backup exists by now, so a failed cleanup is logged and never fails the job."""
+    try:
+        gone = snapshots.prune(collection, protect=newest)
+    except Exception as exc:
+        jobs.append_log(job_id, "snapshot", "warn", f"could not delete old snapshots: {exc}")
+        gone = []
+    try:
+        # What is really there, not only what this call deleted: a cleanup that stopped
+        # half-way, or a snapshot removed by hand, leaves jobs to mark too.
+        left = {s["name"] for s in snapshots.list_snapshots(collection)}
+        for job in jobs.list_jobs():
+            snap = job.get("snapshot") or {}
+            if (job.get("collection") == collection and snap.get("name")
+                    and snap["name"] not in left and not snap.get("deleted")
+                    and job["job_id"] != job_id):
+                jobs.update(job["job_id"], snapshot={**snap, "deleted": True})
+    except Exception as exc:
+        jobs.append_log(job_id, "snapshot", "warn", f"could not check old snapshots: {exc}")
+    if gone:
+        jobs.append_log(job_id, "snapshot", "info",
+                        f"deleted {len(gone)} old snapshot(s): {', '.join(gone)}")
 
 
 def _stage_undo(ctx: _Ctx, job_id: str) -> dict:
@@ -1173,6 +1200,9 @@ def restore_snapshot(job_id: str) -> None:
     snap = job.get("snapshot")
     if not snap or not snap.get("name"):
         raise ValueError(f"job {job_id} has no snapshot")
+    if snap.get("deleted"):
+        raise ValueError(f"the snapshot of job {job_id} was deleted (only the newest "
+                         f"{snapshots.DEFAULT_RETENTION} are kept)")
     if not jobs.try_acquire_import_lock(f"restore-{job_id}"):
         raise Busy("another import job is already running")
     t = threading.Thread(target=_do_restore_snapshot, args=(job_id,),

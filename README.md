@@ -123,8 +123,10 @@ set. To move a shared Qdrant to a key without downtime:
 Every import and book delete first takes a full snapshot of the collection, and writes nothing
 if that fails. Qdrant answers only when the snapshot is complete, so the time grows with the
 corpus. `SNAPSHOT_TIMEOUT_S` (default 1800) and `SNAPSHOT_RESTORE_TIMEOUT_S` (default 3600)
-are the limits. After a timeout Qdrant may still finish the snapshot. Old snapshots are **not**
-deleted automatically: each one is a full copy, so check Qdrant's disk from time to time.
+are the limits. After a timeout Qdrant may still finish the snapshot. Each one is
+a full copy, so once a new snapshot exists only the newest 5 of that collection are kept, and
+older ones are deleted, including any made by hand. A job whose snapshot is gone no longer
+offers "Restore snapshot"; its own "Rollback" does not need one.
 
 ## Skills
 

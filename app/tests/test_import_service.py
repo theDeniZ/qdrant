@@ -308,6 +308,36 @@ class TestSnapshotFailureAborts(ImportServiceTestCase):
         self.assertIsNone(job["snapshot"])
 
 
+class TestSnapshotRetention(ImportServiceTestCase):
+    def _import(self):
+        job_id = import_service.start_job("test-pack", "apply", True, "tester")
+        return self._wait_terminal(job_id)
+
+    def setUp(self):
+        super().setUp()
+        cid, vec = self._seed_canary()
+        _build_pack(self._pack_path(), canary_ids=[cid], canary_vectors=[vec])
+
+    def test_newest_five_are_kept_and_older_jobs_lose_the_restore(self):
+        from app import snapshots as snap_mod
+        self._import_ids = [self._import()["job_id"] for _ in range(6)]
+        self.assertEqual(len(snap_mod.list_snapshots("sop")), 5)
+        first, second = (jobs.load(j) for j in self._import_ids[:2])
+        self.assertTrue(first["snapshot"]["deleted"])
+        self.assertNotIn("deleted", second["snapshot"])
+        with self.assertRaisesRegex(ValueError, "was deleted"):
+            import_service.restore_snapshot(first["job_id"])
+
+    def test_failed_cleanup_does_not_fail_the_import(self):
+        from unittest import mock
+        from app import snapshots as snap_mod
+        with mock.patch.object(snap_mod, "prune", side_effect=snap_mod.SnapshotError("nope")):
+            job = self._import()
+        self.assertEqual(job["status"], "ok")
+        events, _ = jobs.read_log(job["job_id"])
+        self.assertTrue(any("could not delete old snapshots" in e["msg"] for e in events))
+
+
 class TestBookMetadata(ImportServiceTestCase):
     """Book metadata lives on the points — no title table anywhere."""
 

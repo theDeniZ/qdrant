@@ -216,11 +216,13 @@ def import_page(stages: list[str]) -> str:
 <p class="lead">Import a <code>.sopack</code> into Qdrant, follow the job, and undo it if needed. Start with a
 dry run: it checks everything and writes nothing.</p>
 
-<section class="card"><h2>Import a pack</h2>
-<div id="dropzone" class="dropzone" tabindex="0" role="button">Drop a .sopack file here, or click to choose one.</div>
-<input type="file" id="file-input" accept=".sopack" class="hidden">
+<section class="card"><h2>Import packs</h2>
+<div id="dropzone" class="dropzone" tabindex="0" role="button">Drop .sopack files here, or click to choose them.</div>
+<input type="file" id="file-input" accept=".sopack" multiple class="hidden">
 <div class="row"><progress id="upload-bar" value="0" max="100"></progress><span id="upload-label"></span></div>
-<div id="manifest-summary"></div>
+<div id="pack-queue"></div>
+<p class="muted">Several packs are imported as one job with one snapshot and the options below. If one fails,
+all of them are rolled back.</p>
 <div class="row"><label><input type="checkbox" id="allow-overwrite"> Allow overwrite</label>
 <span class="muted">Replaces points that already exist in the collection.</span></div>
 <div class="row"><label><input type="checkbox" id="allow-same-title"> Allow same title</label>

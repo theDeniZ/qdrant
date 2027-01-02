@@ -256,7 +256,7 @@
     const fileInput = document.getElementById("file-input");
     const progressBar = document.getElementById("upload-bar");
     const progressLabel = document.getElementById("upload-label");
-    const manifestBox = document.getElementById("manifest-summary");
+    const packQueueBox = document.getElementById("pack-queue");
     const dryRunBtn = document.getElementById("dry-run-btn");
     const importBtn = document.getElementById("import-btn");
     const overwriteBox = document.getElementById("allow-overwrite");
@@ -276,61 +276,108 @@
 
     if (!dropzone) return; // not on the import page
 
-    let currentPackId = null;
+    // The packs of the next import, in order: {file, state, packId, manifest}.
+    // All of them go into one job, so the buttons wait until every one is uploaded.
+    let queue = [];
+    let uploading = false;
+    let jobActive = false;
+    let queueJobId = null; // the job started from the queue
     let currentJobId = null;
     let logAfter = 0;
     let pollTimer = null;
 
-    // -- manifest -----------------------------------------------------------
+    // -- pack queue -----------------------------------------------------------
 
-    function renderManifest(manifest, packId) {
-      const target = manifest.target || {};
-      const embedding = manifest.embedding || {};
-      const counts = manifest.counts || {};
-      manifestBox.innerHTML = "";
-      const table = el("table", {}, [
-        el("tr", {}, [el("th", { text: "Pack id" }), el("td", { text: packId })]),
-        el("tr", {}, [el("th", { text: "Profile" }), el("td", { text: manifest.profile || "—" })]),
-        el("tr", {}, [el("th", { text: "Collection" }), el("td", { text: target.collection || "—" })]),
-        el("tr", {}, [el("th", { text: "Points" }), el("td", { text: String(counts.points ?? "—") })]),
-        el("tr", {}, [el("th", { text: "Books" }), el("td", { text: String(counts.books ?? "—") })]),
-        el("tr", {}, [el("th", { text: "Embedding model" }), el("td", { text: embedding.model || "—" })]),
-      ]);
-      manifestBox.appendChild(el("div", { class: "manifest" }, [table]));
+    function updateButtons() {
+      const ready = !jobActive && queue.length > 0 && queue.every((q) => q.packId);
+      dryRunBtn.disabled = !ready;
+      importBtn.disabled = !ready;
+      importBtn.textContent = queue.length > 1 ? `Import all ${queue.length}` : "Import";
+      dryRunBtn.textContent = queue.length > 1 ? `Dry run all ${queue.length}` : "Dry run";
+    }
+
+    function renderQueue() {
+      packQueueBox.innerHTML = "";
+      updateButtons();
+      if (!queue.length) return;
+      const rows = queue.map((q) => {
+        const m = q.manifest || {};
+        const counts = m.counts || {};
+        const remove = el("button", {
+          text: "Remove",
+          onclick: () => {
+            queue = queue.filter((x) => x !== q);
+            renderQueue();
+          },
+        });
+        remove.disabled = jobActive || q.state === "uploading";
+        return el("tr", {}, [
+          el("td", { text: q.file.name }),
+          el("td", { class: q.error ? "warn" : "", text: q.error ? `failed: ${q.error}` : q.state }),
+          el("td", { text: m.profile || "—" }),
+          el("td", { class: "num", text: String(counts.points ?? "—") }),
+          el("td", { class: "num", text: String(counts.books ?? "—") }),
+          el("td", { text: (m.embedding || {}).model || "—" }),
+          el("td", {}, [remove]),
+        ]);
+      });
+      packQueueBox.appendChild(el("div", { class: "manifest" }, [el("table", {}, [
+        el("tr", {}, ["File", "Upload", "Profile", "Points", "Books", "Embedding model", ""]
+          .map((h) => el("th", { text: h }))),
+        ...rows,
+      ])]));
     }
 
     // -- upload ---------------------------------------------------------------
 
-    async function handleFile(file) {
-      manifestBox.textContent = "";
-      dryRunBtn.disabled = true;
-      importBtn.disabled = true;
-      currentPackId = null;
-      progressBar.value = 0;
-      progressLabel.textContent = `Hashing ${file.name}…`;
-
+    async function uploadOne(q) {
+      const { file } = q;
+      const onHashProgress = (done, total) => {
+        progressBar.value = Math.round((done / total) * 100);
+        progressLabel.textContent = `Hashing ${file.name}… ${fmtBytes(done)} / ${fmtBytes(total)}`;
+      };
       const onProgress = (received, total, bytesDone, bytesTotal) => {
         progressBar.value = Math.round((received / total) * 100);
         progressLabel.textContent =
           `${file.name}: part ${received}/${total} (${fmtBytes(bytesDone)} / ${fmtBytes(bytesTotal)})`;
       };
-
+      q.state = "uploading";
+      progressBar.value = 0;
+      renderQueue();
       try {
-        const onHashProgress = (done, total) => {
-          progressBar.value = Math.round((done / total) * 100);
-          progressLabel.textContent = `Hashing ${file.name}… ${fmtBytes(done)} / ${fmtBytes(total)}`;
-        };
         const result = await uploadFile(file, onProgress, onHashProgress);
+        q.packId = result.pack_id;
+        q.manifest = result.manifest;
+        q.state = "uploaded";
         progressBar.value = 100;
-        progressLabel.textContent = `Uploaded ${file.name} — pack ${result.pack_id}`;
-        currentPackId = result.pack_id;
-        renderManifest(result.manifest, result.pack_id);
-        dryRunBtn.disabled = false;
-        importBtn.disabled = false;
-        loadPacks();
+        progressLabel.textContent = `Uploaded ${file.name}`;
       } catch (err) {
-        progressLabel.textContent = `Upload failed: ${err.message}`;
+        q.state = "failed";
+        q.error = err.message;
+        progressLabel.textContent = `Upload of ${file.name} failed. Remove it, or add it again.`;
       }
+      renderQueue();
+    }
+
+    async function addFiles(files) {
+      if (jobActive) {
+        progressLabel.textContent = "Wait for the running job before you add packs.";
+        return;
+      }
+      for (const file of files) {
+        const same = (q) => q.file.name === file.name && q.file.size === file.size;
+        queue = queue.filter((q) => !(q.error && same(q))); // adding it again retries it
+        if (!queue.some(same)) queue.push({ file, state: "waiting" });
+      }
+      renderQueue();
+      if (uploading) return; // the loop below picks the new ones up
+      uploading = true;
+      for (let q; (q = queue.find((x) => x.state === "waiting"));) {
+        // eslint-disable-next-line no-await-in-loop
+        await uploadOne(q);
+      }
+      uploading = false;
+      loadPacks();
     }
 
     dropzone.addEventListener("click", () => fileInput.click());
@@ -345,18 +392,20 @@
     dropzone.addEventListener("drop", (e) => {
       e.preventDefault();
       dropzone.classList.remove("drag");
-      if (e.dataTransfer.files.length) handleFile(e.dataTransfer.files[0]);
+      addFiles([...e.dataTransfer.files]);
     });
     fileInput.addEventListener("change", () => {
-      if (fileInput.files.length) handleFile(fileInput.files[0]);
+      const files = [...fileInput.files];
+      fileInput.value = ""; // so choosing the same file again fires "change"
+      addFiles(files);
     });
 
     // -- job creation + polling ------------------------------------------------
 
     async function startJob(mode) {
-      if (!currentPackId) return;
-      dryRunBtn.disabled = true;
-      importBtn.disabled = true;
+      if (!queue.length || !queue.every((q) => q.packId)) return;
+      jobActive = true;
+      renderQueue();
       logView.textContent = "";
       logAfter = 0;
       STAGES.forEach((s) => setStage(s, "pending"));
@@ -367,16 +416,17 @@
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            pack_id: currentPackId, mode, allow_overwrite: !!overwriteBox.checked,
+            pack_ids: queue.map((q) => q.packId), mode, allow_overwrite: !!overwriteBox.checked,
             allow_same_title: !!(sameTitleBox && sameTitleBox.checked),
           }),
         });
         currentJobId = created.job_id;
+        queueJobId = created.job_id;
         pollJob();
       } catch (err) {
         jobStatus.textContent = `Failed to start job: ${err.message}`;
-        dryRunBtn.disabled = false;
-        importBtn.disabled = false;
+        jobActive = false;
+        renderQueue();
       }
     }
 
@@ -396,6 +446,9 @@
       jobStatus.appendChild(el("span", { class: `badge ${job.status}`, text: job.status }));
       if (job.stage) jobStatus.appendChild(el("span", { text: ` (stage: ${job.stage})` }));
       if (job.error) jobStatus.appendChild(el("div", { class: "warn", text: job.error }));
+      if (job.status !== "rolled_back" && job.rollback && job.rollback.performed_at) {
+        jobStatus.appendChild(el("div", { text: "Everything this job wrote was rolled back." }));
+      }
 
       // An import and a book delete run different stage lists.
       const names = (job.stages || []).map((st) => st.name);
@@ -437,8 +490,13 @@
         renderJobPanel(job);
         await pollLog();
         if (TERMINAL.has(job.status)) {
-          dryRunBtn.disabled = !currentPackId;
-          importBtn.disabled = !currentPackId;
+          if (job.job_id === queueJobId) {
+            queueJobId = null;
+            if (job.status === "ok" && job.mode === "apply") queue = []; // all imported
+          }
+          // Also when another job was opened meanwhile: the server refuses a second import.
+          jobActive = false;
+          renderQueue();
           loadJobs();
           return;
         }
@@ -591,12 +649,13 @@
             try { await postJobAction(j.job_id, "cancel"); loadJobs(); } catch (e) { alert(e.message); }
           }));
         }
-        if (j.status === "interrupted") {
+        const rollback = j.rollback || {};
+        if (j.status === "interrupted" && !rollback.started_at) {
           actions.push(jobActionButton("Resume", async () => {
             try { await postJobAction(j.job_id, "resume"); loadJobs(); } catch (e) { alert(e.message); }
           }));
         }
-        if (j.rollback && j.rollback.available && !j.rollback.performed_at) {
+        if (rollback.available && !["running", "cancelling", "rolling_back"].includes(j.status)) {
           actions.push(jobActionButton("Rollback", async () => {
             const typed = prompt(`Type the job id to confirm rollback:\n${j.job_id}`);
             if (typed !== j.job_id) { if (typed !== null) alert("Job id did not match — not rolled back."); return; }
@@ -623,7 +682,8 @@
         jobsBody.appendChild(el("tr", {}, [
           el("td", {}, [el("code", { text: j.job_id })]),
           el("td", {}, [el("code", { text: j.kind === "delete"
-            ? (j.books || []).map(delLabel).join(", ") : j.pack_id })]),
+            ? (j.books || []).map(delLabel).join(", ")
+            : j.pack_id || (j.packs || []).map((p) => p.name).join(", ") })]),
           el("td", { text: j.kind === "delete" ? "delete" : j.mode }),
           el("td", {}, [el("span", { class: `badge ${j.status}`, text: j.status })]),
           el("td", { text: j.stage || "—" }),

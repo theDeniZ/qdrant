@@ -34,7 +34,7 @@ class JobsTestCase(unittest.TestCase):
 class TestCreateLoadSave(JobsTestCase):
     def test_create_then_load_round_trips(self):
         job_id = jobs.new_job_id()
-        created = jobs.create(job_id, pack_id="p1", mode="apply", profile="sop",
+        created = jobs.create(job_id, packs=[{"pack_id": "p1", "name": "p1.sopack"}], mode="apply", profile="sop",
                               collection="sop", operator="tester", allow_overwrite=False)
         loaded = jobs.load(job_id)
         self.assertEqual(loaded, created)
@@ -44,7 +44,7 @@ class TestCreateLoadSave(JobsTestCase):
 
     def test_save_is_atomic_no_tmp_left_behind(self):
         job_id = jobs.new_job_id()
-        jobs.create(job_id, pack_id="p1", mode="apply", profile="sop", collection="sop",
+        jobs.create(job_id, packs=[{"pack_id": "p1", "name": "p1.sopack"}], mode="apply", profile="sop", collection="sop",
                    operator="t", allow_overwrite=False)
         jobs.update(job_id, status="running")
         job_path = jobs.job_dir(job_id) / "job.json"
@@ -55,7 +55,7 @@ class TestCreateLoadSave(JobsTestCase):
 
     def test_update_stage_merges_without_clobbering_other_fields(self):
         job_id = jobs.new_job_id()
-        jobs.create(job_id, pack_id="p1", mode="apply", profile="sop", collection="sop",
+        jobs.create(job_id, packs=[{"pack_id": "p1", "name": "p1.sopack"}], mode="apply", profile="sop", collection="sop",
                    operator="t", allow_overwrite=False)
         jobs.update_stage(job_id, "open", status="ok", detail="42 points")
         jobs.update_stage(job_id, "contract", status="running")
@@ -69,7 +69,7 @@ class TestCreateLoadSave(JobsTestCase):
         ids = []
         for i in range(3):
             job_id = f"2026-09-2{i}T00-00-00-aaaa"
-            jobs.create(job_id, pack_id="p", mode="apply", profile="sop", collection="sop",
+            jobs.create(job_id, packs=[], mode="apply", profile="sop", collection="sop",
                        operator="t", allow_overwrite=False)
             # `create` stamps the real wall-clock time, which several calls in
             # the same test can tie on (second resolution) — pin created_at
@@ -83,14 +83,14 @@ class TestCreateLoadSave(JobsTestCase):
 class TestLog(JobsTestCase):
     def test_append_log_seq_is_monotonic(self):
         job_id = jobs.new_job_id()
-        jobs.create(job_id, pack_id="p", mode="apply", profile="sop", collection="sop",
+        jobs.create(job_id, packs=[], mode="apply", profile="sop", collection="sop",
                    operator="t", allow_overwrite=False)
         events = [jobs.append_log(job_id, "open", "info", f"event {i}") for i in range(5)]
         self.assertEqual([e["seq"] for e in events], [0, 1, 2, 3, 4])
 
     def test_read_log_after_filters_and_reports_next(self):
         job_id = jobs.new_job_id()
-        jobs.create(job_id, pack_id="p", mode="apply", profile="sop", collection="sop",
+        jobs.create(job_id, packs=[], mode="apply", profile="sop", collection="sop",
                    operator="t", allow_overwrite=False)
         for i in range(5):
             jobs.append_log(job_id, "open", "info", f"event {i}")
@@ -116,7 +116,7 @@ class TestImportLock(JobsTestCase):
         # Simulates a second process: no in-memory lock held here, but a job
         # file on disk claims to be running.
         job_id = jobs.new_job_id()
-        jobs.create(job_id, pack_id="p", mode="apply", profile="sop", collection="sop",
+        jobs.create(job_id, packs=[], mode="apply", profile="sop", collection="sop",
                    operator="t", allow_overwrite=False)
         jobs.update(job_id, status="running")
         self.assertFalse(jobs.try_acquire_import_lock("some-other-job"))
@@ -125,7 +125,7 @@ class TestImportLock(JobsTestCase):
 class TestBootRecovery(JobsTestCase):
     def test_running_job_becomes_interrupted(self):
         job_id = jobs.new_job_id()
-        jobs.create(job_id, pack_id="p", mode="apply", profile="sop", collection="sop",
+        jobs.create(job_id, packs=[], mode="apply", profile="sop", collection="sop",
                    operator="t", allow_overwrite=False)
         jobs.update(job_id, status="running", stage="upsert")
         recovered = jobs.boot_recover()
@@ -136,7 +136,7 @@ class TestBootRecovery(JobsTestCase):
 
     def test_terminal_job_is_left_alone(self):
         job_id = jobs.new_job_id()
-        jobs.create(job_id, pack_id="p", mode="apply", profile="sop", collection="sop",
+        jobs.create(job_id, packs=[], mode="apply", profile="sop", collection="sop",
                    operator="t", allow_overwrite=False)
         jobs.update(job_id, status="ok")
         recovered = jobs.boot_recover()

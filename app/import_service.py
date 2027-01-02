@@ -21,7 +21,7 @@ reads them back from the stored points.
 Each stage asserts its own output and refuses to hand a half-result to the
 next (R8). Public entry points for the admin UI::
 
-    start_job(pack_id, mode, allow_overwrite, operator, allow_same_title=False) -> job_id
+    start_job(pack_ids, mode, allow_overwrite, operator, allow_same_title=False) -> job_id
     describe_books(books) -> list[dict]
     start_delete(books, operator, allow_paired=False) -> job_id
     get_job(job_id) -> dict
@@ -31,6 +31,12 @@ next (R8). Public entry points for the admin UI::
     resume(job_id)
     rollback(job_id)
     restore_snapshot(job_id)
+
+An import job carries one or more packs of the same profile. They pass every
+stage together, so there is one snapshot and one undo ledger, and nothing is
+written before every pack has passed ``preflight``. An import that fails or is
+cancelled after its first write is rolled back as a whole (:func:`_finish`);
+one whose process died is left ``interrupted``, to be resumed or rolled back.
 
 Jobs run in a worker thread under the one global import lock
 (``jobs.try_acquire_import_lock``). Every stage talks to the backend only
@@ -49,6 +55,7 @@ import os
 import sys
 import threading
 import time
+import zipfile
 from pathlib import Path
 
 from .pack import contract
@@ -63,9 +70,10 @@ _BACKOFF_CAP_S = 60.0
 _PREFLIGHT_BATCH = 512
 _UPSERT_BATCH = 128
 _UNDO_BATCH = 128
+_ROLLBACK_DELETE_BATCH = 1000
 
 # Stages that always re-run, even on resume — they are read-only against
-# Qdrant and they rebuild transient state (`_Ctx.reader`, live vector config)
+# Qdrant and they rebuild transient state (`_Ctx.readers`, live vector config)
 # that a fresh worker thread has no other way to recover after a process
 # restart.
 #
@@ -149,21 +157,33 @@ class _Ctx:
         self.kind = job.get("kind", "import")
         self.books = job.get("books") or []
         self.allow_paired = bool(job.get("allow_paired", False))
-        self.pack_id = job["pack_id"]
+        self.packs = jobs.packs_of(job)
         self.mode = job["mode"]
         self.collection = job["collection"]
         self.allow_overwrite = bool(job["allow_overwrite"])
         self.allow_same_title = bool(job.get("allow_same_title", False))
         self.profile = contract.get_profile(job["profile"])
-        self.pack_path = _packs_dir() / f"{self.pack_id}.sopack"
         self.target_collection = (self.collection if self.mode == "apply"
                                   else f"{self.collection}__dryrun")
-        self.reader: PackReader | None = None
+        self.readers: list[PackReader] = []     # filled by the open stage, in pack order
         self.adapter = adapter or _make_adapter()
 
+    def books_by_pack(self) -> list[tuple[int, dict]]:
+        """Every manifest book of the job, with the index of its pack."""
+        return [(i, b) for i, r in enumerate(self.readers) for b in r.manifest.get("books") or []]
+
+    def batches(self, size: int):
+        """Every pack's points, one pack after the other."""
+        for reader in self.readers:
+            yield from reader.batches(size=size)
+
+    @property
+    def count(self) -> int:
+        return sum(r.count for r in self.readers)
+
     def close(self) -> None:
-        if self.reader is not None:
-            self.reader.close()
+        for reader in self.readers:
+            reader.close()
 
 
 def _check_cancel(job_id: str) -> None:
@@ -173,19 +193,46 @@ def _check_cancel(job_id: str) -> None:
 
 # ── stages ───────────────────────────────────────────────────────────────────
 
-def _stage_open(ctx: _Ctx, job_id: str) -> dict:
-    if not ctx.pack_path.is_file():
-        raise StageFailure("open", f"pack not found: {ctx.pack_path}")
+def _each_pack(ctx: _Ctx, job_id: str, stage: str, fn) -> list[str]:
+    """``fn(i)`` for every pack; its details. Checks all packs before it
+    refuses, so one run names every bad pack."""
+    details, problems = [], []
+    for i, pack in enumerate(ctx.packs):
+        _check_cancel(job_id)
+        label = f"{pack['name']}: " if len(ctx.packs) > 1 else ""
+        try:
+            detail = fn(i)
+        except StageFailure as exc:
+            problems.append(f"{label}{exc}")
+            continue
+        details.append(detail)
+        if label:
+            jobs.append_log(job_id, stage, "info", f"{label}{detail}")
+    if problems:
+        raise StageFailure(stage, "; ".join(problems))
+    return details
+
+
+def _open_pack(ctx: _Ctx, i: int) -> str:
+    path = _packs_dir() / f"{ctx.packs[i]['pack_id']}.sopack"
+    if not path.is_file():
+        raise StageFailure("open", f"pack not found: {path}")
     try:
-        reader = PackReader(ctx.pack_path)
+        reader = PackReader(path)
     except PackError as exc:
         raise StageFailure("open", str(exc)) from exc
+    ctx.readers.append(reader)
     errors = reader.check()
     if errors:
-        reader.close()
         raise StageFailure("open", "; ".join(errors))
-    ctx.reader = reader
-    return {"detail": f"{reader.count} point(s), profile {reader.profile.name}"}
+    return f"{reader.count} point(s), profile {reader.profile.name}"
+
+
+def _stage_open(ctx: _Ctx, job_id: str) -> dict:
+    details = _each_pack(ctx, job_id, "open", lambda i: _open_pack(ctx, i))
+    if len(details) == 1:
+        return {"detail": details[0]}
+    return {"detail": f"{len(details)} packs, {ctx.count} point(s), profile {ctx.profile.name}"}
 
 
 def _stage_contract(ctx: _Ctx, job_id: str) -> dict:
@@ -312,19 +359,23 @@ def _stage_probe(ctx: _Ctx, job_id: str) -> dict:
     """Schema-aware (SOPACK-2-FORMAT.md §4): a ``sopack/1`` pack keeps the
     live-canary probe (unchanged since before M1); a ``sopack/2`` pack runs
     the three-step calibration probe instead."""
-    schema = ctx.reader.manifest.get("schema")
-    if schema == contract.SCHEMA_PACK_V1:
-        return _stage_probe_v1(ctx, job_id)
-    return _stage_probe_v2(ctx, job_id)
+    def probe(i: int) -> str:
+        reader = ctx.readers[i]
+        if reader.manifest.get("schema") == contract.SCHEMA_PACK_V1:
+            return _probe_v1(ctx, reader)
+        return run_calibration_probe(reader, ctx.adapter, ctx.profile, ctx.collection)
+
+    details = _each_pack(ctx, job_id, "probe", probe)
+    return {"detail": details[0] if len(details) == 1 else f"all {len(details)} packs passed"}
 
 
-def _stage_probe_v1(ctx: _Ctx, job_id: str) -> dict:
-    probe = ctx.reader.manifest.get("probe") or {}
+def _probe_v1(ctx: _Ctx, reader: PackReader) -> str:
+    probe = reader.manifest.get("probe") or {}
     canaries = probe.get("canaries") or []
     if not canaries:
         raise StageFailure("probe", "pack carries no canary probe — refusing (not skippable, "
                                     "no flag)")
-    vectors = ctx.reader.probe_vectors()
+    vectors = reader.probe_vectors()
     if len(vectors) != len(canaries):
         raise StageFailure("probe", f"probe vector count ({len(vectors)}) != canary count "
                                     f"({len(canaries)})")
@@ -358,12 +409,7 @@ def _stage_probe_v1(ctx: _Ctx, job_id: str) -> dict:
             problems.append(f"canary {pid}: cosine {cos:.5f} < {min_required}")
     if problems:
         raise StageFailure("probe", "; ".join(problems))
-    return {"detail": f"{len(canaries)} canaries, worst cosine {worst:.5f}"}
-
-
-def _stage_probe_v2(ctx: _Ctx, job_id: str) -> dict:
-    detail = run_calibration_probe(ctx.reader, ctx.adapter, ctx.profile, ctx.collection)
-    return {"detail": detail}
+    return f"{len(canaries)} canaries, worst cosine {worst:.5f}"
 
 
 def _manifest_code(profile, b: dict):
@@ -448,9 +494,36 @@ def _retrieve_existing_ids(adapter: store_adapter.StoreAdapter, collection: str,
     return {row["id"] for row in rows}
 
 
+def _clashes_between_packs(ctx: _Ctx) -> tuple[list[str], list[str]]:
+    """What the store cannot show, because no pack of the job is in it yet:
+    ``(same book in two packs, same title under two codes)``. The second
+    follows the author rule of :func:`_same_title_holders`."""
+    same_book, same_title = [], []
+    by_code: dict[tuple, int] = {}
+    by_title: dict[tuple, list[tuple[int, str, str | None]]] = {}
+    for i, b in ctx.books_by_pack():
+        code = _manifest_code(ctx.profile, b)
+        lang = b.get("lang") if ctx.profile.name == "sop" else None
+        label = f"{lang + ':' if lang else ''}{code}"
+        first = by_code.setdefault((lang, code), i)
+        if first != i:
+            same_book.append(f"{label} is in {ctx.packs[first]['name']} and {ctx.packs[i]['name']}")
+            continue
+        if ctx.profile.name != "sop":
+            continue
+        author = b.get("author")
+        seen = by_title.setdefault((lang, b.get("title")), [])
+        for j, other, other_author in seen:
+            if j != i and other != code and not (author and other_author and author != other_author):
+                same_title.append(f"{label} — {b.get('title')!r} is also in "
+                                  f"{ctx.packs[j]['name']} as {other}")
+        seen.append((i, code, author))
+    return same_book, same_title
+
+
 def _stage_preflight(ctx: _Ctx, job_id: str) -> dict:
     profile = ctx.profile
-    books = ctx.reader.manifest.get("books") or []
+    books = [b for _, b in ctx.books_by_pack()]
     stamped_egw = []
     if profile.name == "sop":
         missing = _missing_book_metadata(books)
@@ -459,7 +532,11 @@ def _stage_preflight(ctx: _Ctx, job_id: str) -> dict:
                                             "--title/--book-pair): " + "; ".join(missing))
         stamped_egw = [f"{b.get('lang')}:{b.get('book_code')}" for b in books
                        if not b.get("corpus")]
-    collisions, reindexed, new_books, same_title = [], [], [], []
+    same_book, same_title = _clashes_between_packs(ctx)
+    if same_book:
+        raise StageFailure("preflight", f"{len(same_book)} book(s) are in more than one pack, "
+                                        "refusing: " + "; ".join(same_book))
+    collisions, reindexed, new_books = [], [], []
 
     for b in books:
         code = _manifest_code(profile, b)
@@ -499,8 +576,8 @@ def _stage_preflight(ctx: _Ctx, job_id: str) -> dict:
                                         "live code to re-import): " + "; ".join(same_title))
 
     overwrite_ids: list[str] = []
-    new_count = 0
-    for points, _vectors in ctx.reader.batches(size=_PREFLIGHT_BATCH):
+    new_ids: list[str] = []
+    for points, _vectors in ctx.batches(_PREFLIGHT_BATCH):
         _check_cancel(job_id)
         ids = [p["id"] for p in points]
         existing = _retrieve_existing_ids(ctx.adapter, ctx.collection, ids)
@@ -508,8 +585,13 @@ def _stage_preflight(ctx: _Ctx, job_id: str) -> dict:
             if pid in existing:
                 overwrite_ids.append(pid)
             else:
-                new_count += 1
+                new_ids.append(pid)
 
+    if len(ctx.packs) > 1:
+        repeated = len(overwrite_ids) + len(new_ids) - len({*overwrite_ids, *new_ids})
+        if repeated:
+            raise StageFailure("preflight", f"{repeated} point id(s) occur more than once in "
+                                            "these packs, refusing")
     if overwrite_ids and not ctx.allow_overwrite:
         raise StageFailure("preflight", f"{len(overwrite_ids)} point(s) already exist; "
                                         "refusing without allow_overwrite")
@@ -517,11 +599,14 @@ def _stage_preflight(ctx: _Ctx, job_id: str) -> dict:
     d = jobs.job_dir(job_id)
     d.mkdir(parents=True, exist_ok=True)
     (d / "overwrite_ids.txt").write_text("\n".join(overwrite_ids), encoding="utf-8")
+    # The rollback set, complete before the first write: a process that dies
+    # mid-upsert must not leave points that no ledger names.
+    (d / "created_ids.txt").write_text("\n".join(new_ids), encoding="utf-8")
 
     jobs.update(job_id, counts={**jobs.load(job_id)["counts"], "books": len(books),
                                 "overwritten": len(overwrite_ids)})
     detail = (f"{len(new_books)} new book(s), {len(reindexed)} re-index book(s), "
-              f"{new_count} new point(s), {len(overwrite_ids)} overwrite point(s)")
+              f"{len(new_ids)} new point(s), {len(overwrite_ids)} overwrite point(s)")
     if same_title:
         detail += "; allowed same title: " + "; ".join(same_title)
     if stamped_egw:
@@ -530,12 +615,15 @@ def _stage_preflight(ctx: _Ctx, job_id: str) -> dict:
     return {"detail": detail}
 
 
-def _overwrite_ids(job_id: str) -> list[str]:
-    p = jobs.job_dir(job_id) / "overwrite_ids.txt"
+def _read_ids(job_id: str, name: str) -> list[str]:
+    p = jobs.job_dir(job_id) / name
     if not p.is_file():
         return []
-    text = p.read_text(encoding="utf-8")
-    return [line for line in text.splitlines() if line]
+    return [line for line in p.read_text(encoding="utf-8").splitlines() if line]
+
+
+def _overwrite_ids(job_id: str) -> list[str]:
+    return _read_ids(job_id, "overwrite_ids.txt")
 
 
 def _stage_snapshot(ctx: _Ctx, job_id: str) -> dict:
@@ -612,46 +700,55 @@ def _capture_undo(ctx: _Ctx, job_id: str, ids: list[str], what: str) -> int:
     return captured
 
 
-def _upsert_with_retry(adapter: store_adapter.StoreAdapter, collection: str,
-                       points: list[dict], job_id: str) -> None:
+def _with_retry(call, job_id: str, stage: str, what: str) -> None:
     delay = 1.0
     last_exc: Exception | None = None
     for attempt in range(1, _MAX_RETRIES + 1):
         try:
-            adapter.upsert(collection, points)
+            call()
             return
         except store_adapter.AdapterError as exc:
             last_exc = exc
             if attempt == _MAX_RETRIES:
                 break
-            jobs.append_log(job_id, "upsert", "warn",
-                            f"batch failed (attempt {attempt}/{_MAX_RETRIES}): {exc}; "
+            jobs.append_log(job_id, stage, "warn",
+                            f"{what} failed (attempt {attempt}/{_MAX_RETRIES}): {exc}; "
                             f"retrying in {delay:.0f}s")
             time.sleep(min(delay, _BACKOFF_CAP_S))
             delay = min(delay * 2, _BACKOFF_CAP_S)
-    raise StageFailure("upsert", f"batch failed after {_MAX_RETRIES} attempts: {last_exc}")
+    raise StageFailure(stage, f"{what} failed after {_MAX_RETRIES} attempts: {last_exc}")
 
 
 def _stage_upsert(ctx: _Ctx, job_id: str) -> dict:
-    overwrite_ids = set(_overwrite_ids(job_id))
-    total = ctx.reader.count
+    total = ctx.count
+    overwritten = _overwrite_ids(job_id)
+    created = _read_ids(job_id, "created_ids.txt")
+    if len(created) + len(overwritten) != total:
+        # A job interrupted under a version that wrote this ledger batch by batch.
+        known = set(overwritten)
+        created = [p["id"] for points, _ in ctx.batches(_PREFLIGHT_BATCH) for p in points
+                   if p["id"] not in known]
+        (jobs.job_dir(job_id) / "created_ids.txt").write_text("\n".join(created),
+                                                              encoding="utf-8")
     jobs.update(job_id, progress={"points_total": total, "points_written": 0, "batches": 0})
+    if ctx.mode == "apply":     # from here on there is something to roll back
+        jobs.update(job_id, rollback={"available": True, "performed_at": None})
 
     written = 0
     batches_done = 0
-    created_path = jobs.job_dir(job_id) / "created_ids.txt"
-    with created_path.open("w", encoding="utf-8") as created_fh:
-        for points, vectors in ctx.reader.batches(size=_UPSERT_BATCH):
+    for i, reader in enumerate(ctx.readers):
+        if len(ctx.readers) > 1:
+            jobs.append_log(job_id, "upsert", "info",
+                            f"pack {i + 1}/{len(ctx.readers)}: {ctx.packs[i]['name']}")
+        for points, vectors in reader.batches(size=_UPSERT_BATCH):
             _check_cancel(job_id)
             body_points = [
                 {"id": p["id"], "vector": v,
                  "payload": _normalized(p["payload"]) if ctx.profile.name == "sop" else p["payload"]}
                 for p, v in zip(points, vectors)
             ]
-            _upsert_with_retry(ctx.adapter, ctx.target_collection, body_points, job_id)
-            for p in points:
-                if p["id"] not in overwrite_ids:
-                    created_fh.write(p["id"] + "\n")
+            _with_retry(lambda: ctx.adapter.upsert(ctx.target_collection, body_points),
+                        job_id, "upsert", "batch")
             written += len(points)
             batches_done += 1
             jobs.update(job_id, progress={"points_total": total, "points_written": written,
@@ -662,10 +759,8 @@ def _stage_upsert(ctx: _Ctx, job_id: str) -> dict:
     if written != total:
         raise StageFailure("upsert", f"wrote {written} point(s), pack declares {total}")
 
-    created_n = sum(1 for _ in created_path.read_text(encoding="utf-8").splitlines()
-                    if _.strip()) if created_path.exists() else 0
-    jobs.update(job_id, counts={**jobs.load(job_id)["counts"], "created": created_n,
-                                "overwritten": len(overwrite_ids)})
+    jobs.update(job_id, counts={**jobs.load(job_id)["counts"], "created": len(created),
+                                "overwritten": len(overwritten)})
     return {"detail": f"{written} point(s) written to {ctx.target_collection}"}
 
 
@@ -709,7 +804,7 @@ def _retrievable(adapter: store_adapter.StoreAdapter, collection: str, profile, 
 
 
 def _stage_verify(ctx: _Ctx, job_id: str) -> dict:
-    books = ctx.reader.manifest.get("books") or []
+    books = [b for _, b in ctx.books_by_pack()]
     problems = []
     for b in books:
         code = _manifest_code(ctx.profile, b)
@@ -752,7 +847,8 @@ def _stage_report(ctx: _Ctx, job_id: str) -> dict:
         head = [
             f"# Import report — {job_id}",
             "",
-            f"- pack: `{job['pack_id']}`",
+            *(f"- pack: `{p['pack_id']}`" + (f" ({p['name']})" if p["name"] != p["pack_id"] else "")
+              for p in ctx.packs),
             f"- profile / collection: `{job['profile']}` / `{ctx.target_collection}`",
             f"- mode: {job['mode']}",
             f"- operator: {job['operator']}",
@@ -899,8 +995,7 @@ def _stage_delete_preflight(ctx: _Ctx, job_id: str) -> dict:
 
 
 def _delete_ids(job_id: str) -> list[str]:
-    p = jobs.job_dir(job_id) / "delete_ids.txt"
-    return [ln for ln in p.read_text(encoding="utf-8").splitlines() if ln] if p.is_file() else []
+    return _read_ids(job_id, "delete_ids.txt")
 
 
 def _stage_delete_undo(ctx: _Ctx, job_id: str) -> dict:
@@ -968,8 +1063,22 @@ def _end(job_id: str, **fields) -> None:
 
 
 def _finish(job_id: str, ctx: _Ctx, *, status: str, error: str | None = None) -> None:
+    """End the job. An import that did not succeed but already wrote is rolled
+    back first, all packs of it; it keeps its own status and error, and
+    ``rollback.performed_at`` says that the store is as before. If that
+    rollback fails too, it stays available for the operator to repeat."""
     _cleanup(ctx, job_id)
-    _end(job_id, status=status, finished_at=jobs.now_iso(), error=error)
+    fields = {}
+    if status != "ok" and ctx.kind == "import" and jobs.load(job_id)["rollback"]["available"]:
+        jobs.append_log(job_id, "rollback", "warn", f"import {status}: rolling back every write")
+        try:
+            _undo_writes(job_id)
+            fields["rollback"] = {"available": False, "performed_at": jobs.now_iso()}
+        except Exception as exc:
+            jobs.append_log(job_id, "rollback", "error", str(exc))
+            error = f"{error or status}; the automatic rollback failed, run Rollback: {exc}"
+            status = "failed"
+    _end(job_id, status=status, finished_at=jobs.now_iso(), error=error, **fields)
 
 
 def _run(job_id: str) -> None:
@@ -1031,25 +1140,53 @@ def _run(job_id: str) -> None:
 
 # ── public API ───────────────────────────────────────────────────────────────
 
-def start_job(pack_id: str, mode: str, allow_overwrite: bool, operator: str,
+def _peek_manifest(pack_id: str) -> dict:
+    """A pack's manifest, without the full integrity check of the open stage."""
+    path = _packs_dir() / f"{pack_id}.sopack"
+    if not path.is_file():
+        raise FileNotFoundError(f"pack not found: {path}")
+    try:
+        with zipfile.ZipFile(path) as zf:
+            return json.loads(zf.read("manifest.json"))
+    except (zipfile.BadZipFile, KeyError, ValueError) as exc:
+        raise ValueError(f"cannot open pack {pack_id}: {exc}") from exc
+
+
+def _pack_name(pack_id: str) -> str:
+    """The uploaded file's name (``app/uploads.py`` keeps it beside the pack)."""
+    try:
+        meta = json.loads((_packs_dir() / f"{pack_id}.meta.json").read_text(encoding="utf-8"))
+        return meta.get("name") or pack_id
+    except (OSError, ValueError):
+        return pack_id
+
+
+def start_job(pack_ids: str | list[str], mode: str, allow_overwrite: bool, operator: str,
               allow_same_title: bool = False) -> str:
+    """Import one pack, or several as one all-or-nothing job: one snapshot,
+    the same flags for all. They must share a profile, since a snapshot covers
+    one collection."""
+    if isinstance(pack_ids, str):
+        pack_ids = [pack_ids]
     if mode not in ("dry-run", "apply"):
         raise ValueError(f"mode must be 'dry-run' or 'apply', got {mode!r}")
-    pack_path = _packs_dir() / f"{pack_id}.sopack"
-    if not pack_path.is_file():
-        raise FileNotFoundError(f"pack not found: {pack_path}")
-    try:
-        with PackReader(pack_path) as peek:
-            manifest = peek.manifest
-    except PackError as exc:
-        raise ValueError(f"cannot open pack: {exc}") from exc
-    profile = contract.get_profile(manifest.get("profile", ""))
+    if not pack_ids:
+        raise ValueError("no pack given")
+    if len(set(pack_ids)) != len(pack_ids):
+        raise ValueError("the same pack is given more than once")
+    packs = [{"pack_id": p, "name": _pack_name(p)} for p in pack_ids]
+    profiles = [contract.get_profile(_peek_manifest(p).get("profile", "")) for p in pack_ids]
+    profile = profiles[0]
+    if any(p.name != profile.name for p in profiles):
+        raise ValueError("packs of different profiles cannot share one import, because each "
+                         "profile has its own collection and snapshot: "
+                         + ", ".join(f"{k['name']} ({p.name})" for k, p in zip(packs, profiles)))
 
     job_id = jobs.new_job_id()
     if not jobs.try_acquire_import_lock(job_id):
         raise Busy("another import job is already running")
     try:
-        jobs.create(job_id, pack_id=pack_id, mode=mode, profile=profile.name,
+        jobs.create(job_id, packs=packs, mode=mode, profile=profile.name,
                    collection=store_adapter.collection_for(profile.name), operator=operator,
                    allow_overwrite=allow_overwrite, allow_same_title=allow_same_title)
     except Exception:
@@ -1077,7 +1214,7 @@ def start_delete(books, operator: str, allow_paired: bool = False) -> str:
     if not jobs.try_acquire_import_lock(job_id):
         raise Busy("another import job is already running")
     try:
-        jobs.create(job_id, pack_id=None, mode="apply", profile="sop",
+        jobs.create(job_id, packs=[], mode="apply", profile="sop",
                     collection=store_adapter.collection_for("sop"), operator=operator,
                     allow_overwrite=False, kind="delete", books=books,
                     allow_paired=allow_paired)
@@ -1113,6 +1250,8 @@ def resume(job_id: str) -> None:
     job = jobs.load(job_id)
     if job["status"] != "interrupted":
         raise ValueError(f"job {job_id} is {job['status']!r}, not 'interrupted'")
+    if (job.get("rollback") or {}).get("started_at"):
+        raise ValueError(f"job {job_id} was interrupted during its rollback; run Rollback again")
     if not jobs.try_acquire_import_lock(job_id):
         raise Busy("another import job is already running")
     jobs.append_log(job_id, job.get("stage"), "info", "resuming interrupted job")
@@ -1120,40 +1259,52 @@ def resume(job_id: str) -> None:
     t.start()
 
 
-def _do_rollback(job_id: str) -> None:
+def _undo_writes(job_id: str) -> None:
+    """Delete the points the job created and put back those it overwrote or
+    deleted. Safe to repeat, and to run over a half-finished write."""
     job = jobs.load(job_id)
     collection = job["collection"]
+    jobs.update(job_id, status="rolling_back",
+                rollback={**job["rollback"], "started_at": jobs.now_iso()})
     adapter = _make_adapter()
-    d = jobs.job_dir(job_id)
     try:
-        created_path = d / "created_ids.txt"
-        created = [ln for ln in created_path.read_text(encoding="utf-8").splitlines() if ln] \
-            if created_path.is_file() else []
+        created = _read_ids(job_id, "created_ids.txt")
+        for i in range(0, len(created), _ROLLBACK_DELETE_BATCH):
+            chunk = created[i:i + _ROLLBACK_DELETE_BATCH]
+            _with_retry(lambda: adapter.delete_points(collection, chunk),
+                        job_id, "rollback", "delete")
         if created:
-            adapter.delete_points(collection, created)
             jobs.append_log(job_id, "rollback", "info", f"deleted {len(created)} created point(s)")
 
-        undo_path = d / "undo.jsonl"
         restored = 0
-        if undo_path.is_file():
-            batch: list[dict] = []
-            for line in undo_path.read_text(encoding="utf-8").splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                rec = json.loads(line)
-                batch.append({"id": rec["id"], "vector": rec["vector"], "payload": rec["payload"]})
-                if len(batch) >= _UNDO_BATCH:
-                    adapter.upsert(collection, batch)
-                    restored += len(batch)
-                    batch = []
-            if batch:
-                adapter.upsert(collection, batch)
-                restored += len(batch)
-        jobs.append_log(job_id, "rollback", "info", f"restored {restored} overwritten point(s)")
+        batch: list[dict] = []
 
+        def flush() -> None:
+            nonlocal restored
+            _with_retry(lambda: adapter.upsert(collection, batch), job_id, "rollback", "restore")
+            restored += len(batch)
+            batch.clear()
+
+        undo_path = jobs.job_dir(job_id) / "undo.jsonl"
+        if undo_path.is_file():
+            # Line by line: with its vectors, the ledger of several packs can exceed the RAM.
+            with undo_path.open(encoding="utf-8") as fh:
+                for line in fh:
+                    if line.strip():
+                        rec = json.loads(line)
+                        batch.append({k: rec[k] for k in ("id", "vector", "payload")})
+                    if len(batch) >= _UNDO_BATCH:
+                        flush()
+            if batch:
+                flush()
+        jobs.append_log(job_id, "rollback", "info", f"restored {restored} overwritten point(s)")
+    finally:
         invalidate_book_cache()
 
+
+def _do_rollback(job_id: str) -> None:
+    try:
+        _undo_writes(job_id)
         _end(job_id, status="rolled_back", finished_at=jobs.now_iso(),
              rollback={"available": False, "performed_at": jobs.now_iso()})
     except Exception as exc:

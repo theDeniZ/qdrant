@@ -47,18 +47,30 @@ long. Parts must arrive in order; a gap is rejected.
 
 | Method | Path | Body | Returns |
 |---|---|---|---|
-| `POST` | `/import/jobs` | `{"pack_id": str, "mode": "dry-run"\|"apply", "allow_overwrite": bool, "allow_same_title": bool}` (both flags optional, default `false`) | `{"job_id": str}` (202) |
+| `POST` | `/import/jobs` | `{"pack_ids": [str, …], "mode": "dry-run"\|"apply", "allow_overwrite": bool, "allow_same_title": bool}` (both flags optional, default `false`; `"pack_id": str` is accepted for one pack) | `{"job_id": str}` (202) |
 | `GET` | `/import/jobs` | — | `{"jobs": [<job summary>, …]}` newest first |
 | `GET` | `/import/jobs/{job_id}` | — | `<job>` (full) |
 | `GET` | `/import/jobs/{job_id}/log?after={seq}` | — | `{"events": [<event>, …], "next": int}` |
 | `GET` | `/import/jobs/{job_id}/report` | — | `text/markdown` |
 | `POST` | `/import/jobs/{job_id}/cancel` | — | `{"status": "cancelling"}` |
-| `POST` | `/import/jobs/{job_id}/resume` | — | `{"status": "running"}`; only from `interrupted` |
+| `POST` | `/import/jobs/{job_id}/resume` | — | `{"status": "running"}`; only from `interrupted`, and not if it was interrupted during a rollback |
 | `POST` | `/import/jobs/{job_id}/rollback` | `{"confirm": "<job_id>"}` | `{"status": "rolling_back"}` |
 | `POST` | `/import/jobs/{job_id}/restore-snapshot` | `{"confirm": "<snapshot name>"}` | `{"status": "restoring"}` |
 
 `POST /import/jobs` returns `409 {"error": "busy"}` if another job is running — there
 is one global import lock and never two concurrent imports.
+
+**Several packs in one job.** `pack_ids` are imported in order as one all-or-nothing job: the same
+flags apply to all, every pack must pass `open`, `probe` and `preflight` before anything is written,
+and one snapshot covers them. They must have the same `profile` (`400` otherwise), because a
+snapshot covers one collection. `preflight` also compares the packs with each other: the same book
+in two packs is refused, and the same title under two codes needs `allow_same_title`.
+
+**A failed or cancelled import is rolled back automatically**, whatever its number of packs, if it
+had begun to write. The job keeps its status (`failed` / `cancelled`) and error, and
+`rollback.performed_at` is set. If that rollback fails too (e.g. Qdrant is down),
+`rollback.available` stays `true` and `POST …/rollback` repeats it. If the server process dies, the job
+becomes `interrupted`: the operator resumes it or rolls it back.
 
 **Book identity is decided here, from the store** — the client (`sopack`) knows
 nothing about what is imported. `preflight` checks every book in the pack:
@@ -103,7 +115,8 @@ exactly. The job carries `books` and `allow_paired`; `counts` is `{"deleted", "b
 ```jsonc
 {
   "job_id": "2026-09-22T10-14-03-ab12",
-  "pack_id": "…",
+  "pack_id": "…",                       // null when the job has several packs
+  "packs": [{"pack_id": "…", "name": "wdys.sopack"}],
   "mode": "apply",
   "profile": "sop",
   "collection": "sop",
@@ -132,7 +145,7 @@ exactly. The job carries `books` and `allow_paired`; `counts` is `{"deleted", "b
   "snapshot": {"name": "sop-2026-09-22-10-14-05.snapshot", "size": 3821991234},
   "counts": {"created": 0, "overwritten": 0, "books": 51},
   "error": null,
-  "rollback": {"available": true, "performed_at": null}
+  "rollback": {"available": true, "performed_at": null}   // + "started_at" once a rollback began
 }
 ```
 
@@ -168,7 +181,7 @@ import, rollback or snapshot restore the server drops its cached book list.
   job.json                the object above, rewritten atomically on every change
   log.ndjson              append-only
   undo.jsonl              {"id", "payload", "vector"} of every point overwritten
-  created_ids.txt         one point id per line — the exact rollback set
+  created_ids.txt         one point id per line — the exact rollback set, complete before the first write
   report.md
 ```
 

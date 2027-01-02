@@ -32,16 +32,11 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
-from . import (admin_views as views, calllog, import_service, keystore, qdrant_auth, ratelimit,
-               uploads)
+from . import (admin_views as views, calllog, import_service, jobs, keystore, qdrant_auth,
+               ratelimit, uploads)
 
 _PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 _PUBLIC_URL = os.environ.get("PUBLIC_URL", "https://qdrant.example.com").rstrip("/")
-# Matches app/jobs.py's own ``jobs_dir()`` — both sides must agree on where a
-# job's report.md lives. Read directly rather than importing app.jobs: the
-# seam this module calls is import_service, and the report file's location is
-# a documented disk convention (docs/IMPORT-API.md §4), not a seam function.
-_JOBS_DIR = os.environ.get("JOBS_DIR", "/data/jobs")
 _STATIC_DIR = Path(__file__).parent / "static"
 _STATIC = {"import.js": "text/javascript", "admin.js": "text/javascript", "admin.css": "text/css"}
 
@@ -305,7 +300,8 @@ async def packs_list(request: Request) -> Response:
     packs = uploads.list_packs()
     by_pack: dict[str, list[str]] = {}
     for job in _safe_list_jobs():
-        by_pack.setdefault(job.get("pack_id"), []).append(job.get("job_id"))
+        for p in jobs.packs_of(job):
+            by_pack.setdefault(p["pack_id"], []).append(job.get("job_id"))
     for p in packs:
         p["imported_by"] = by_pack.get(p["pack_id"], [])
     return JSONResponse({"packs": packs})
@@ -325,7 +321,8 @@ async def packs_delete(request: Request) -> Response:
         return resp
     pack_id = request.path_params["pack_id"]
     for job in _safe_list_jobs():
-        if job.get("pack_id") == pack_id and job.get("status") == "running":
+        if (job.get("status") == "running"
+                and pack_id in [p["pack_id"] for p in jobs.packs_of(job)]):
             return _err("busy", f"job {job.get('job_id')} is running against this pack", 409)
     try:
         uploads.delete_pack(pack_id)
@@ -359,14 +356,16 @@ async def jobs_create(request: Request) -> Response:
     if (resp := _guard(request, mutating=True)) is not None:
         return resp
     body = await _json_body(request)
-    pack_id = body.get("pack_id")
+    pack_ids = body.get("pack_ids") or ([body["pack_id"]] if body.get("pack_id") else [])
     mode = body.get("mode")
     allow_overwrite = bool(body.get("allow_overwrite", False))
     allow_same_title = bool(body.get("allow_same_title", False))
-    if not pack_id or mode not in ("dry-run", "apply"):
-        return _err("bad_request", "pack_id and mode ('dry-run'|'apply') are required")
+    if (not isinstance(pack_ids, list) or not pack_ids
+            or not all(isinstance(p, str) and p for p in pack_ids)
+            or mode not in ("dry-run", "apply")):
+        return _err("bad_request", "pack_ids (or pack_id) and mode ('dry-run'|'apply') are required")
     try:
-        job_id = import_service.start_job(pack_id, mode, allow_overwrite, _operator(request),
+        job_id = import_service.start_job(pack_ids, mode, allow_overwrite, _operator(request),
                                           allow_same_title=allow_same_title)
     except Exception as exc:
         code, detail, status = _map_exc(exc)
@@ -447,7 +446,7 @@ async def jobs_report(request: Request) -> Response:
     if (resp := _guard(request)) is not None:
         return resp
     job_id = request.path_params["job_id"]
-    path = Path(_JOBS_DIR) / job_id / "report.md"
+    path = jobs.job_dir(job_id) / "report.md"
     if not path.exists():
         return _err("not_found", "no report for this job", 404)
     return Response(path.read_text(encoding="utf-8"), media_type="text/markdown")

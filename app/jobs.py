@@ -87,17 +87,19 @@ def _atomic_write(path: Path, text: str) -> None:
 
 # ── job CRUD ─────────────────────────────────────────────────────────────────
 
-def create(job_id: str, *, pack_id: str, mode: str, profile: str, collection: str,
+def create(job_id: str, *, packs: list[dict], mode: str, profile: str, collection: str,
            operator: str, allow_overwrite: bool, allow_same_title: bool = False,
            kind: str = "import", books: list[dict] | None = None,
            allow_paired: bool = False) -> dict:
     """Create a new job directory + job.json in status 'queued'. *kind* is
-    ``import`` (a pack) or ``delete`` (*books*, no pack)."""
+    ``import`` (*packs*, ``[{"pack_id", "name"}, …]``) or ``delete`` (*books*,
+    no pack)."""
     stages = DELETE_STAGES if kind == "delete" else STAGES
     job = {
         "job_id": job_id,
         "kind": kind,
-        "pack_id": pack_id,
+        "pack_id": packs[0]["pack_id"] if len(packs) == 1 else None,
+        "packs": packs,
         "mode": mode,
         "profile": profile,
         "collection": collection,
@@ -124,6 +126,15 @@ def create(job_id: str, *, pack_id: str, mode: str, profile: str, collection: st
     save(job_id, job)
     _log_path(job_id).touch(exist_ok=True)
     return job
+
+
+def packs_of(job: dict) -> list[dict]:
+    """``[{"pack_id", "name"}, …]`` of *job*, also of one saved before a job
+    could carry several packs."""
+    if "packs" in job:
+        return job["packs"]
+    pack_id = job.get("pack_id")
+    return [{"pack_id": pack_id, "name": pack_id}] if pack_id else []
 
 
 def load(job_id: str) -> dict:

@@ -128,6 +128,10 @@ a full copy, so once a new snapshot exists only the newest 5 of that collection 
 older ones are deleted, including any made by hand. A job whose snapshot is gone no longer
 offers "Restore snapshot"; its own "Rollback" does not need one.
 
+Several packs of the same profile can be imported as one job (drop them together in the admin UI):
+they share one snapshot. An import that fails or is cancelled while it writes is rolled back as a
+whole. After a restart of the server in the middle of an import, choose Resume or Rollback.
+
 ## Skills
 
 `app/skills.py` serves `skills/` on `/mcp` with the MCP Skills extension

@@ -54,10 +54,10 @@ class _Busy(Exception):
     pass
 
 
-def _fake_start_job(pack_id, mode, allow_overwrite, operator, allow_same_title=False):
+def _fake_start_job(pack_ids, mode, allow_overwrite, operator, allow_same_title=False):
     job_id = f"job-{len(_fake_jobs) + 1}"
     _fake_jobs[job_id] = {
-        "job_id": job_id, "pack_id": pack_id, "mode": mode, "status": "queued",
+        "job_id": job_id, "packs": [{"pack_id": p, "name": p} for p in pack_ids], "mode": mode, "status": "queued",
         "stage": None, "operator": operator, "allow_overwrite": allow_overwrite,
         "created_at": "2026-09-22T00:00:00Z", "started_at": None, "finished_at": None,
         "stages": [], "progress": {}, "counts": {},
@@ -293,6 +293,28 @@ class AdminImportTests(unittest.TestCase):
         )
         self.assertEqual(good.status_code, 200, good.text)
         self.assertEqual(good.json(), {"status": "restoring"})
+
+    # ── jobs: several packs ──────────────────────────────────────────────
+
+    def test_several_packs_start_one_job(self):
+        before = len(_fake_jobs)
+        r = self.client.post("/import/jobs", json={"pack_ids": ["a", "b"], "mode": "apply"},
+                             headers=AUTH)
+        self.assertEqual(r.status_code, 202, r.text)
+        self.assertEqual(len(_fake_jobs), before + 1)
+        self.assertEqual([p["pack_id"] for p in _fake_jobs[r.json()["job_id"]]["packs"]], ["a", "b"])
+
+    def test_bad_pack_ids_are_refused(self):
+        for bad in ([], "ab", [1], [""], None):
+            r = self.client.post("/import/jobs", json={"pack_ids": bad, "mode": "apply"}, headers=AUTH)
+            self.assertEqual(r.status_code, 400, bad)
+
+    def test_a_pack_of_a_running_batch_cannot_be_deleted(self):
+        job_id = self.client.post("/import/jobs", json={"pack_ids": ["c", "d"], "mode": "apply"},
+                                  headers=AUTH).json()["job_id"]
+        _fake_jobs[job_id]["status"] = "running"
+        self.addCleanup(_fake_jobs[job_id].__setitem__, "status", "ok")
+        self.assertEqual(self.client.delete("/import/packs/d", headers=AUTH).status_code, 409)
 
     # ── book delete ──────────────────────────────────────────────────────
 

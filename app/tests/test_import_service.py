@@ -644,6 +644,227 @@ class TestCancel(ImportServiceTestCase):
             self.assertEqual(len(self.qdrant.points("sop")), 1)  # only the canary
 
 
+class TestSeveralPacks(ImportServiceTestCase):
+    """Several packs in one job: one snapshot, all or nothing."""
+
+    def setUp(self):
+        super().setUp()
+        self.cid, self.vec = self._seed_canary()
+        sleep = mock.patch.object(import_service.time, "sleep")    # retry backoff; tests keep theirs
+        self._sleep = time.sleep
+        sleep.start()
+        self.addCleanup(sleep.stop)
+
+    def _wait_terminal(self, job_id, timeout=15.0, extra=()):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            job = import_service.get_job(job_id)
+            if job["status"] in ("ok", "failed", "cancelled", "rolled_back", *extra):
+                return job
+            self._sleep(0.02)
+        self.fail(f"stuck at {job['status']!r}")
+
+    def _pack(self, name, **kw):
+        kw = {"book_code": name, "slug": name.lower(), "canary_ids": [self.cid],
+              "canary_vectors": [self.vec], **kw}
+        return _build_pack(self._pack_path(name), pack_id=name, **kw)
+
+    def _start(self, *names, mode="apply", overwrite=False, **kw):
+        return import_service.start_job(list(names), mode, overwrite, "tester", **kw)
+
+    def _seed_overwritten(self):
+        """Pack A re-indexes one live point, so a rollback has to restore it."""
+        ids = self._pack("A")
+        self.qdrant.put_point("sop", ids[0], {"lang": "en", "book_code": "A", "slug": "a",
+                                              "raw_text": "ORIGINAL\u2028TEXT"}, _vec(700))
+
+    def _fail_writes_after(self, n, exc):
+        """Upserts into the store fail from the (n+1)th on, until ``self.broken`` is False."""
+        real = store_adapter.QdrantAdapter.upsert
+        calls = []
+        self.broken = True
+
+        def upsert(adapter, collection, points):
+            calls.append(len(points))
+            if self.broken and len(calls) > n:
+                raise exc
+            return real(adapter, collection, points)
+
+        p = mock.patch.object(store_adapter.QdrantAdapter, "upsert", upsert)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_all_are_imported_with_one_snapshot_and_rolled_back_together(self):
+        self._seed_overwritten()
+        self._pack("B", n_points=2)
+        before = self.qdrant.snapshot_of("sop")
+        job = self._wait_terminal(self._start("A", "B", overwrite=True))
+        self.assertEqual(job["status"], "ok", job["error"])
+        self.assertEqual(len(self.qdrant.snapshots["sop"]), 1)
+        self.assertEqual(job["counts"], {"created": 4, "overwritten": 1, "books": 2})
+        self.assertEqual([p["pack_id"] for p in job["packs"]], ["A", "B"])
+        self.assertEqual(len(self.qdrant.points("sop")), 1 + 3 + 2)
+
+        import_service.rollback(job["job_id"])
+        deadline = time.time() + 10
+        while import_service.get_job(job["job_id"])["status"] != "rolled_back" and time.time() < deadline:
+            self._sleep(0.02)
+        self.assertEqual(self.qdrant.snapshot_of("sop"), before)
+
+    def _crash_in_the_second_pack(self, exc):
+        self._seed_overwritten()
+        self._pack("B")
+        before = self.qdrant.snapshot_of("sop")
+        mid = []
+        real_undo = import_service._undo_writes
+
+        def undo(job_id):
+            mid.append(self.qdrant.snapshot_of("sop"))
+            self.broken = False
+            real_undo(job_id)
+
+        self._fail_writes_after(1, exc)
+        with mock.patch.object(import_service, "_undo_writes", undo):
+            job = self._wait_terminal(self._start("A", "B", overwrite=True))
+        self.assertEqual(job["status"], "failed")
+        self.assertTrue(job["error"].startswith("upsert: "), job["error"])
+        self.assertNotEqual(mid, [before])      # pack A had been written
+        self.assertEqual(self.qdrant.snapshot_of("sop"), before)
+        self.assertFalse(job["rollback"]["available"])
+        self.assertTrue(job["rollback"]["performed_at"])
+
+    def test_a_store_error_in_the_second_pack_rolls_back_the_first(self):
+        self._crash_in_the_second_pack(store_adapter.AdapterError("simulated"))
+
+    def test_a_bug_in_the_second_pack_rolls_back_the_first(self):
+        self._crash_in_the_second_pack(RuntimeError("bug"))
+
+    def test_a_failed_verify_rolls_back(self):
+        self._pack("A")
+        self._pack("B")
+        before = self.qdrant.snapshot_of("sop")
+        with mock.patch.object(import_service, "_retrievable", return_value=False):
+            job = self._wait_terminal(self._start("A", "B"))
+        self.assertEqual((job["status"], job["stage"]), ("failed", "verify"))
+        self.assertEqual(self.qdrant.snapshot_of("sop"), before)
+
+    def test_cancel_while_writing_rolls_back(self):
+        self._pack("A")
+        self._pack("B")
+        before = self.qdrant.snapshot_of("sop")
+        real = store_adapter.QdrantAdapter.upsert
+
+        def upsert(adapter, collection, points):
+            real(adapter, collection, points)
+            import_service.cancel(jobs.current_running_job())
+
+        with mock.patch.object(store_adapter.QdrantAdapter, "upsert", upsert):
+            job = self._wait_terminal(self._start("A", "B"))
+        self.assertEqual(job["status"], "cancelled")
+        self.assertTrue(job["rollback"]["performed_at"])
+        self.assertEqual(self.qdrant.snapshot_of("sop"), before)
+
+    def test_a_failed_automatic_rollback_can_be_repeated(self):
+        self._seed_overwritten()
+        self._pack("B")
+        before = self.qdrant.snapshot_of("sop")
+        self._fail_writes_after(1, store_adapter.AdapterError("simulated"))
+        job = self._wait_terminal(self._start("A", "B", overwrite=True))
+        self.assertEqual(job["status"], "failed")
+        self.assertIn("automatic rollback failed", job["error"])
+        self.assertTrue(job["rollback"]["available"])
+
+        self.broken = False
+        import_service.rollback(job["job_id"])
+        deadline = time.time() + 10
+        while import_service.get_job(job["job_id"])["status"] != "rolled_back" and time.time() < deadline:
+            self._sleep(0.02)
+        self.assertEqual(self.qdrant.snapshot_of("sop"), before)
+
+    def test_a_killed_process_leaves_a_complete_ledger(self):
+        """Between a write and the next line of code nothing may be unrecorded."""
+        self._pack("A")
+        self._pack("B")
+        ledgers = []
+        real = store_adapter.QdrantAdapter.upsert
+
+        def upsert(adapter, collection, points):
+            job = jobs.load(jobs.current_running_job())
+            ledgers.append((len(import_service._read_ids(job["job_id"], "created_ids.txt")),
+                            job["rollback"]["available"]))
+            real(adapter, collection, points)
+
+        with mock.patch.object(store_adapter.QdrantAdapter, "upsert", upsert):
+            self.assertEqual(self._wait_terminal(self._start("A", "B"))["status"], "ok")
+        self.assertEqual(ledgers, [(6, True), (6, True)])
+
+    def test_resume_is_refused_after_an_interrupted_rollback(self):
+        self._pack("A")
+        job_id = self._start("A")
+        job = self._wait_terminal(job_id)
+        jobs.update(job_id, status="interrupted",
+                    rollback={**job["rollback"], "started_at": jobs.now_iso()})
+        with self.assertRaisesRegex(ValueError, "during its rollback"):
+            import_service.resume(job_id)
+
+    def test_one_bad_pack_stops_all_before_the_snapshot(self):
+        self._pack("A")
+        self._pack("B", canary_vectors=[_vec(99999)])
+        before = self.qdrant.snapshot_of("sop")
+        job = self._wait_terminal(self._start("A", "B"))
+        self.assertEqual((job["status"], job["stage"]), ("failed", "probe"))
+        self.assertIn("B: canary", job["error"])
+        self.assertEqual(self.qdrant.snapshot_of("sop"), before)
+        self.assertFalse(self.qdrant.snapshots.get("sop"))
+        self.assertIsNone(job["rollback"]["performed_at"])
+
+    def test_the_same_book_in_two_packs_is_refused(self):
+        self._pack("A")
+        self._pack("B", book_code="A", slug="a")
+        job = self._wait_terminal(self._start("A", "B", overwrite=True))
+        self.assertEqual(job["stage"], "preflight")
+        self.assertIn("en:A is in A and B", job["error"])
+
+    def test_the_same_title_in_two_packs_needs_the_flag(self):
+        self._pack("A")
+        self._pack("B")
+        for name in "AB":
+            self._retitle(name, "One Title")
+        job = self._wait_terminal(self._start("A", "B"))
+        self.assertEqual(job["stage"], "preflight")
+        self.assertIn("'One Title' is also in A as A", job["error"])
+        job = self._wait_terminal(self._start("A", "B", allow_same_title=True))
+        self.assertEqual(job["status"], "ok", job["error"])
+
+    def _retitle(self, name, title):
+        path = self._pack_path(name)
+        with zipfile.ZipFile(path) as zf:
+            entries = {n: zf.read(n) for n in zf.namelist()}
+        manifest = json.loads(entries["manifest.json"])
+        manifest["books"][0]["title"] = title
+        entries["manifest.json"] = json.dumps(manifest).encode()
+        with zipfile.ZipFile(path, "w") as zf:
+            for n, data in entries.items():
+                zf.writestr(n, data)
+
+    def test_dry_run_of_several_packs_writes_nothing(self):
+        self._pack("A")
+        self._pack("B")
+        before = self.qdrant.snapshot_of("sop")
+        job = self._wait_terminal(self._start("A", "B", mode="dry-run"))
+        self.assertEqual(job["status"], "ok", job["error"])
+        self.assertEqual(self.qdrant.snapshot_of("sop"), before)
+        self.assertNotIn("sop__dryrun", self.qdrant.collections)
+
+    def test_bad_selections_are_value_errors(self):
+        self._pack("A")
+        self._pack("BIB", profile="bible")
+        for names in ([], ["A", "A"], ["A", "BIB"]):
+            with self.assertRaises(ValueError):
+                self._start(*names)
+        self.assertEqual(jobs.list_jobs(), [])
+
+
 class TestDeleteBooks(ImportServiceTestCase):
     """Book delete: a ``kind: "delete"`` job removes every point of a
     lang + book_code, after a snapshot and an undo ledger; rollback puts the
